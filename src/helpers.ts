@@ -62,9 +62,11 @@ export function execPromise(
   const timeout = timeoutMs ?? getTimeoutMs();
   return new Promise((resolve, reject) => {
     // Argument arrays bypass the shell so media paths remain literal.
+    const processGroup = process.platform !== 'win32';
     const child = spawn(command, args || [], {
       shell: args === undefined,
       env: process.env,
+      detached: processGroup,
       stdio: onReady ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
     });
     // Bridges may signal readiness on a dedicated pipe without adding control
@@ -74,9 +76,21 @@ export function execPromise(
     let stderr = '';
     let isTimedOut = false;
 
+    let escalation: NodeJS.Timeout | undefined;
+    const signalEngine = (signal: NodeJS.Signals) => {
+      if (!child.pid) return;
+      try {
+        if (processGroup) process.kill(-child.pid, signal);
+        else child.kill(signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') console.error(error);
+      }
+    };
+
     const timer = setTimeout(() => {
       isTimedOut = true;
-      child.kill('SIGTERM');
+      signalEngine('SIGTERM');
+      escalation = setTimeout(() => signalEngine('SIGKILL'), 1000);
     }, timeout);
 
     child.stdout!.on('data', (chunk: Buffer) => {
@@ -103,6 +117,8 @@ export function execPromise(
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       if (isTimedOut) {
+        clearTimeout(escalation);
+        signalEngine('SIGKILL');
         const error = new Error(`Timed out after ${timeout / 1000}s: ${command}`);
         Object.assign(error, { stdout, stderr });
         reject(error);

@@ -94,15 +94,19 @@ export class LogFileManager {
   readLog(runId: string): string {
     const logFilePath = this.getLogFilePath(runId);
 
-    if (!fs.existsSync(logFilePath)) {
-      return '';
-    }
-
+    let fd: number | undefined;
     try {
-      return fs.readFileSync(logFilePath, 'utf-8');
+      fd = fs.openSync(logFilePath, 'r');
+      const size = fs.fstatSync(fd).size;
+      const buffer = Buffer.alloc(Math.min(size, 256 * 1024));
+      const offset = size - buffer.length;
+      const read = fs.readSync(fd, buffer, 0, buffer.length, offset);
+      return (offset > 0 ? '[earlier log truncated]\n' : '') + buffer.toString('utf8', 0, read);
     } catch (error) {
-      console.error(`[${new Date().toISOString()}] Error reading log file:`, error);
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.error(error);
       return '';
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
   }
 

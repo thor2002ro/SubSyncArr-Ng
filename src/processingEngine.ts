@@ -17,6 +17,7 @@ export class ProcessingEngine extends EventEmitter {
   private enabledEngines: string[];
   private logBuffer: string[] = [];
   private maxLogBufferSize: number;
+  private fileLogSize = 0;
   private fileLogs: Map<string, string[]> = new Map();
   private replaceOriginalRequested: boolean;
   private replaceOriginalSubtitle: boolean;
@@ -44,28 +45,23 @@ export class ProcessingEngine extends EventEmitter {
   }
 
   private appendFileLog(srtPath: string, message: string): void {
-    let logs = this.fileLogs.get(srtPath);
-    if (!logs) {
-      logs = [];
-      this.fileLogs.set(srtPath, logs);
-    }
-    if (logs.length >= 300) {
-      logs.shift();
-    }
+    message = message.slice(-4096);
+    const logs = this.fileLogs.get(srtPath) || [];
+    if (logs.length >= 300) this.fileLogSize -= logs.shift()!.length + 64;
     logs.push(message);
+    this.fileLogSize += message.length + 64;
+    this.fileLogs.delete(srtPath);
+    this.fileLogs.set(srtPath, logs);
+    while (this.fileLogSize > 512 * 1024) {
+      const [oldestPath, oldestLogs] = this.fileLogs.entries().next().value!;
+      this.fileLogSize -= oldestLogs.shift()!.length + 64;
+      if (oldestLogs.length === 0) this.fileLogs.delete(oldestPath);
+    }
     this.emit('file:log', { srtPath, log: message });
   }
 
   getFileLogs(srtPath: string): string[] {
     return this.fileLogs.get(srtPath) || [];
-  }
-
-  getAllActiveFileLogs(): Record<string, string[]> {
-    const result: Record<string, string[]> = {};
-    for (const [path, logs] of this.fileLogs.entries()) {
-      result[path] = logs;
-    }
-    return result;
   }
 
   getLogs(): string[] {
@@ -111,7 +107,6 @@ export class ProcessingEngine extends EventEmitter {
   }
 
   private async processFile(srtPath: string): Promise<void> {
-    this.fileLogs.set(srtPath, []);
     const fileName = srtPath.split('/').pop() || srtPath;
     const startMsg = `[${new Date().toISOString()}] Processing: ${fileName}`;
     this.log(startMsg);
@@ -126,7 +121,16 @@ export class ProcessingEngine extends EventEmitter {
       return;
     }
 
-    const videoPath = findMatchingVideoFile(srtPath);
+    let videoPath: string | null;
+    try {
+      videoPath = findMatchingVideoFile(srtPath);
+    } catch (error) {
+      const message = `Cannot check for a matching video for ${srtPath}: ${String(error)}`;
+      this.log(message);
+      this.appendFileLog(srtPath, message);
+      this.emit('file:failed', { srtPath });
+      return;
+    }
 
     this.emit('file:started', { srtPath, videoPath });
 
@@ -135,7 +139,7 @@ export class ProcessingEngine extends EventEmitter {
       this.log(noVideoMsg);
       this.appendFileLog(srtPath, noVideoMsg);
 
-      const shouldDeleteOrphan = process.env.DELETE_ORPHANED_SRT !== 'false';
+      const shouldDeleteOrphan = process.env.DELETE_ORPHANED_SRT === 'true';
       if (shouldDeleteOrphan) {
         try {
           if (existsSync(srtPath)) {
@@ -436,5 +440,6 @@ export class ProcessingEngine extends EventEmitter {
     this.cancelledFiles.clear();
     this.clearLogs();
     this.fileLogs.clear();
+    this.fileLogSize = 0;
   }
 }

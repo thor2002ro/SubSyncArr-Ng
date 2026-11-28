@@ -197,10 +197,7 @@ export class ProcessingCoordinator {
       throw new Error('No run is currently in progress');
     }
 
-    // Get all files and cancel them
-    const files = this.stateManager.getFileResults(run.id);
-    const allFilePaths = files.map((f) => f.file_path);
-    this.engine.stopAllProcessing(allFilePaths);
+    this.engine.stopAllProcessing(this.stateManager.getDatabase().getFilePaths(run.id));
 
     // Mark run as cancelled
     this.stateManager.cancelRun(run.id);

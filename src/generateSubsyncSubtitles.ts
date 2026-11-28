@@ -1,8 +1,8 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { existsSync, statSync, unlinkSync } from 'fs';
+import { link, mkdtemp, rm } from 'fs/promises';
 import { homedir } from 'os';
-import { basename, join, resolve } from 'path';
+import { basename, dirname, join, resolve } from 'path';
 import { getSuffixConfig } from './config';
 import {
   buildOutputPath,
@@ -96,6 +96,7 @@ export async function generateSubsyncSubtitles(
 
   const deadline = Date.now() + getTimeoutMs();
   const remainingTimeout = () => Math.max(1, deadline - Date.now());
+  let tempDir: string | undefined;
   let releaseStartup: (() => void) | undefined;
   try {
     // Read the original name: encoding normalization can replace it with input.srt.
@@ -128,11 +129,8 @@ export async function generateSubsyncSubtitles(
     releaseStartup = await reserveStartup(lockPath, deadline);
     if (!refLang) refLang = await detectReferenceLanguage(videoPath, refStream, remainingTimeout());
 
-    if (existsSync(outputPath)) {
-      if (!statSync(outputPath).isFile()) throw new Error(`SubSync output is not a regular file: ${outputPath}`);
-      // Upstream refuses to overwrite even a zero-byte output from a crashed run.
-      unlinkSync(outputPath);
-    }
+    tempDir = await mkdtemp(join(dirname(outputPath), '.subsync-'));
+    const tempOutput = join(tempDir, 'output.subsync.srt');
 
     return await withUtf8Subtitle(srtPath, onLog, async (inputPath) => {
       const args = [
@@ -150,7 +148,7 @@ export async function generateSubsyncSubtitles(
         videoPath,
         ...(refStream ? ['--ref-stream', refStream] : ['--ref-stream-by-type', 'audio']),
         '--out',
-        outputPath.replace(/\{/g, '{{').replace(/\}/g, '}}'),
+        tempOutput.replace(/\{/g, '{{').replace(/\}/g, '}}'),
         '--out-enc',
         'UTF-8',
       ];
@@ -167,8 +165,16 @@ export async function generateSubsyncSubtitles(
         [join(__dirname, 'subsyncBridge.py'), '--notify-ready', lockPath, ...args],
         releaseStartup,
       );
-      if (!isNonEmptyFile(outputPath)) {
+      if (!isNonEmptyFile(tempOutput)) {
         throw Object.assign(new Error('SubSync did not produce a non-empty subtitle file'), { stdout, stderr });
+      }
+      try {
+        await link(tempOutput, outputPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST' && isNonEmptyFile(outputPath)) {
+          return { success: true, message: `Skipping ${outputPath} - already processed`, skipped: true };
+        }
+        throw error;
       }
       return {
         success: true,
@@ -178,13 +184,6 @@ export async function generateSubsyncSubtitles(
       };
     });
   } catch (error) {
-    if (existsSync(outputPath)) {
-      try {
-        unlinkSync(outputPath);
-      } catch {
-        // Preserve the engine failure even if output cleanup fails.
-      }
-    }
     const message = error instanceof Error ? error.message : String(error);
     const execError = error as { stdout?: string; stderr?: string };
     const isTimeout = /SIGTERM|timed out/i.test(message);
@@ -199,5 +198,6 @@ export async function generateSubsyncSubtitles(
   } finally {
     // Spawn errors, failed preparation and timeouts also unblock the queue.
     releaseStartup?.();
+    if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(console.error);
   }
 }

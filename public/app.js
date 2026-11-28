@@ -98,7 +98,6 @@ class SubsyncarrPlusClient {
       this.hasConnected = true;
       this.updateConnection(true);
       if (reconnected) {
-        this.fetchHistory();
         this.fetchConfigStatus();
       }
     };
@@ -141,6 +140,7 @@ class SubsyncarrPlusClient {
     switch (msg.type) {
       case 'state':
         this.applyState(msg.data);
+        this.fetchHistory();
         break;
       case 'file:log':
         this.handleFileLog(msg.data.srtPath, msg.data.log);
@@ -182,7 +182,7 @@ class SubsyncarrPlusClient {
         ]);
         this.clearedRunId = this.getDisplayRun()?.id;
         if (msg.data.currentRun) this.state.currentRun = msg.data.currentRun;
-        this.state.files = msg.data.files || [];
+        this.state.files = this.state.files.filter((file) => file.status === 'processing');
         this.render();
         break;
     }
@@ -218,19 +218,24 @@ class SubsyncarrPlusClient {
       const response = await fetch('/api/history');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const history = await response.json();
-      const details = await Promise.all(
-        history.map(async (run) => {
-          try {
-            const result = await fetch(`/api/runs/${encodeURIComponent(run.id)}`);
+      const details = [];
+      for (const run of history) {
+        try {
+          const files = [];
+          let offset = 0;
+          do {
+            if (request !== this.historyRequest) return;
+            const result = await fetch(`/api/runs/${encodeURIComponent(run.id)}?offset=${offset}`);
             if (!result.ok) throw new Error(`HTTP ${result.status}`);
             const data = await result.json();
-            const files = data.files || [];
-            return { ...run, files, engineStats: this.calculateEngineStats(files), detailsAvailable: true };
-          } catch {
-            return { ...run, files: [], detailsAvailable: false };
-          }
-        }),
-      );
+            files.push(...data.files);
+            offset = data.nextOffset;
+          } while (offset !== null);
+          details.push({ ...run, files, engineStats: this.calculateEngineStats(files), detailsAvailable: true });
+        } catch {
+          details.push({ ...run, files: [], detailsAvailable: false });
+        }
+      }
       if (request !== this.historyRequest) return;
       this.history = history;
       this.historyCache = Object.fromEntries(details.map((run) => [run.id, run]));

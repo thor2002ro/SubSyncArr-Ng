@@ -175,19 +175,6 @@ export class StateManager extends EventEmitter {
     }
   }
 
-  clearCompletedFiles(): void {
-    if (!this.currentRunId) {
-      return;
-    }
-
-    const files = this.db.getFileResults(this.currentRunId);
-    files.forEach((file) => {
-      if (['completed', 'skipped', 'error'].includes(file.status)) {
-        this.emit('file:cleared', file);
-      }
-    });
-  }
-
   // Query methods
   getCurrentRun(): Run | null {
     return this.currentRunId ? this.db.getRun(this.currentRunId) : null;
@@ -197,8 +184,8 @@ export class StateManager extends EventEmitter {
     return this.db.getRunHistory(limit);
   }
 
-  getFileResults(runId: string): FileResult[] {
-    return this.db.getFileResults(runId);
+  getFileResults(runId: string, limit?: number, offset?: number): FileResult[] {
+    return this.db.getFileResults(runId, limit, offset);
   }
 
   appendLog(runId: string, logMessage: string): void {

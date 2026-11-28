@@ -1,0 +1,276 @@
+diff --git a/gizmo/media/audiodec.cpp b/gizmo/media/audiodec.cpp
+index 6afbc41..60e8af2 100644
+--- a/gizmo/media/audiodec.cpp
++++ b/gizmo/media/audiodec.cpp
+@@ -60,7 +60,6 @@ void AudioDec::stop()
+ 		m_output->stop();
+ 
+ 	av_frame_free(&m_frame);
+-	avcodec_close(m_codecCtx);
+ 	avcodec_free_context(&m_codecCtx);
+ }
+ 
+@@ -86,7 +85,7 @@ bool AudioDec::feed(const AVPacket *packet)
+ 	if ((ret < 0) && (ret != AVERROR(EAGAIN)) && (ret != AVERROR_EOF))
+ 		throw EXCEPTION_FFMPEG("audio decoder failed", ret)
+ 			.module("AudioDec", "avcodec_send_packet")
+-			.time(m_timeBase * packet->pts);
++			.time(packet ? m_timeBase * packet->pts : 0.0);
+ 
+ 	bool gotFrame = false;
+ 	while (true)
+@@ -99,7 +98,7 @@ bool AudioDec::feed(const AVPacket *packet)
+ 		if (ret < 0)
+ 			throw EXCEPTION_FFMPEG("audio decoder failed", ret)
+ 				.module("AudioDec", "avcodec_receive_frame")
+-				.time(m_timeBase * packet->pts);
++				.time(packet ? m_timeBase * packet->pts : 0.0);
+ 
+ 		su_ensure_frame_layout(m_frame);
+ 
+@@ -112,11 +111,7 @@ bool AudioDec::feed(const AVPacket *packet)
+ 
+ void AudioDec::flush()
+ {
+-	AVPacket packet;
+-	av_init_packet(&packet);
+-	packet.data = NULL;
+-	packet.size = 0;
+-	while (feed(&packet));
++	feed(nullptr);
+ 
+ 	if (m_output)
+ 		m_output->flush();
+diff --git a/gizmo/media/demux.cpp b/gizmo/media/demux.cpp
+index 38436b9..8aa532a 100644
+--- a/gizmo/media/demux.cpp
++++ b/gizmo/media/demux.cpp
+@@ -18,6 +18,7 @@ static AVInputFormat *getInputFormatByFname(const char *path);
+ 
+ 
+ Demux::Demux(const string &fileName, function<bool()> runCb) :
++	m_packet(allocatePacket()),
+ 	m_formatContext(NULL),
+ 	m_position(0.0),
+ 	m_streams(NULL),
+@@ -138,25 +139,23 @@ void Demux::stop()
+ 
+ bool Demux::step()
+ {
+-	AVPacket packet;
+-	av_init_packet(&packet);
+-
+-	int res = av_read_frame(m_formatContext, &packet);
++	AVPacket *packet = m_packet.get();
++	int res = av_read_frame(m_formatContext, packet);
+ 
+ 	if (res >= 0)
+ 	{
+-		ScopeExit scopedPacketUnrefGuard([&packet](){ av_packet_unref(&packet); });
++		ScopeExit scopedPacketUnrefGuard([packet](){ av_packet_unref(packet); });
+ 
+-		unsigned streamID = packet.stream_index;
++		unsigned streamID = packet->stream_index;
+ 		if (streamID < m_streamsNo)
+ 		{
+ 			Demux::Stream &stream = m_streams[streamID];
+ 
+ 			for (shared_ptr<Decoder> dec : stream.decoders)
+-				dec->feed(&packet);
++				dec->feed(packet);
+ 
+-			if (packet.pts != AV_NOPTS_VALUE)
+-				m_position = (double) packet.pts * stream.timeBase;
++			if (packet->pts != AV_NOPTS_VALUE)
++				m_position = (double) packet->pts * stream.timeBase;
+ 		}
+ 
+ 		return true;
+diff --git a/gizmo/media/demux.h b/gizmo/media/demux.h
+index c967234..467d242 100644
+--- a/gizmo/media/demux.h
++++ b/gizmo/media/demux.h
+@@ -2,6 +2,7 @@
+ #define __DEMUX_H__
+ 
+ #include "decoder.h"
++#include "packet.h"
+ #include "stream.h"
+ #include <vector>
+ #include <string>
+@@ -43,6 +44,7 @@ class Demux
+ 		void flush();
+ 
+ 	private:
++		Packet m_packet;
+ 		AVFormatContext *m_formatContext;
+ 		StreamsFormat m_streamsInfo;
+ 		std::atomic<double> m_position;
+diff --git a/gizmo/media/ffmpeg-channel-compat.h b/gizmo/media/ffmpeg-channel-compat.h
+index 9ec5533..9b7069a 100644
+--- a/gizmo/media/ffmpeg-channel-compat.h
++++ b/gizmo/media/ffmpeg-channel-compat.h
+@@ -37,16 +37,20 @@ inline int su_channel_from_mask(uint64_t channel_mask)
+ 
+ inline int su_get_channels(const AVCodecContext *ctx)  { return ctx->ch_layout.nb_channels; }
+ inline int su_get_channels(const AVFrame *frame)        { return frame->ch_layout.nb_channels; }
+-inline uint64_t su_get_channel_layout(const AVCodecContext *ctx)  { return (uint64_t) ctx->ch_layout.u.mask; }
+-inline uint64_t su_get_channel_layout(const AVFrame *frame)       { return (uint64_t) frame->ch_layout.u.mask; }
++inline uint64_t su_native_channel_mask(const AVChannelLayout &layout)
++{
++    return layout.order == AV_CHANNEL_ORDER_NATIVE ? layout.u.mask : 0;
++}
++inline uint64_t su_get_channel_layout(const AVCodecContext *ctx) { return su_native_channel_mask(ctx->ch_layout); }
++inline uint64_t su_get_channel_layout(const AVFrame *frame) { return su_native_channel_mask(frame->ch_layout); }
+ 
+ // --- default layout mask from channel count (was av_get_default_channel_layout) ---
+ 
+ inline uint64_t su_get_default_channel_layout(int channels)
+ {
+-    AVChannelLayout l;
++    AVChannelLayout l{};
+     av_channel_layout_default(&l, channels);
+-    uint64_t mask = (uint64_t) l.u.mask;
++    uint64_t mask = su_native_channel_mask(l);
+     av_channel_layout_uninit(&l);
+     return mask;
+ }
+@@ -66,7 +70,7 @@ inline void su_set_frame_layout(AVFrame *frame, uint64_t mask, int channels)
+ 
+ inline void su_ensure_frame_layout(AVFrame *frame)
+ {
+-    if (frame->ch_layout.u.mask == 0 && frame->ch_layout.nb_channels > 0)
++    if (frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC && frame->ch_layout.nb_channels > 0)
+     {
+         int nb = frame->ch_layout.nb_channels;
+         av_channel_layout_uninit(&frame->ch_layout);
+@@ -103,8 +107,8 @@ inline int su_get_channel_index(uint64_t layout_mask, uint64_t channel_mask)
+     int chan = su_channel_from_mask(channel_mask);
+     if (chan < 0) return -1;
+ 
+-    AVChannelLayout l;
+-    av_channel_layout_from_mask(&l, layout_mask);
++    AVChannelLayout l{};
++    if (av_channel_layout_from_mask(&l, layout_mask) < 0) return -1;
+     int idx = av_channel_layout_index_from_channel(&l, (enum AVChannel) chan);
+     av_channel_layout_uninit(&l);
+     return idx;
+@@ -116,9 +120,14 @@ inline int su_swr_set_opts(struct SwrContext **ps,
+         uint64_t out_mask, enum AVSampleFormat out_fmt, int out_rate,
+         uint64_t in_mask,  enum AVSampleFormat in_fmt,  int in_rate)
+ {
+-    AVChannelLayout outL, inL;
+-    av_channel_layout_from_mask(&outL, out_mask);
+-    av_channel_layout_from_mask(&inL,  in_mask);
++    AVChannelLayout outL{}, inL{};
++    if (av_channel_layout_from_mask(&outL, out_mask) < 0 ||
++        av_channel_layout_from_mask(&inL, in_mask) < 0)
++    {
++        av_channel_layout_uninit(&outL);
++        av_channel_layout_uninit(&inL);
++        return AVERROR(EINVAL);
++    }
+     int res = swr_alloc_set_opts2(ps,
+             &outL, out_fmt, out_rate,
+             &inL,  in_fmt,  in_rate,
+diff --git a/gizmo/media/packet.h b/gizmo/media/packet.h
+new file mode 100644
+index 0000000..c4b4bc1
+--- /dev/null
++++ b/gizmo/media/packet.h
+@@ -0,0 +1,23 @@
++#pragma once
++#include <memory>
++#include "general/exception.h"
++
++extern "C" {
++#include <libavcodec/packet.h>
++}
++
++struct PacketDeleter
++{
++	void operator()(AVPacket *packet) const { av_packet_free(&packet); }
++};
++
++using Packet = std::unique_ptr<AVPacket, PacketDeleter>;
++
++inline Packet allocatePacket()
++{
++	Packet packet(av_packet_alloc());
++	if (!packet)
++		throw EXCEPTION("can't allocate AVPacket").module("FFmpeg", "av_packet_alloc");
++
++	return packet;
++}
+diff --git a/gizmo/media/resampler.cpp b/gizmo/media/resampler.cpp
+index 35f172c..f9b76d5 100644
+--- a/gizmo/media/resampler.cpp
++++ b/gizmo/media/resampler.cpp
+@@ -134,6 +134,11 @@ void Resampler::initSwrContext(const AudioFormat &out, const AudioFormat &in)
+ 
+ void Resampler::feed(const AVFrame *frame)
+ {
++	if (frame->ch_layout.order != AV_CHANNEL_ORDER_NATIVE)
++		throw EXCEPTION("audio channel order cannot be represented as a channel mask")
++			.module("Resampler", "feed")
++			.add("format", AudioFormat(frame).toString());
++
+ 	m_outFrame->nb_samples = m_bufferSize;
+ 	m_outFrame->pts = frame->pts;
+ 
+diff --git a/gizmo/media/subdec.cpp b/gizmo/media/subdec.cpp
+index bb221e3..8a2cb31 100644
+--- a/gizmo/media/subdec.cpp
++++ b/gizmo/media/subdec.cpp
+@@ -1,4 +1,5 @@
+ #include "subdec.h"
++#include "packet.h"
+ #include "demux.h"
+ #include "text/utf8.h"
+ #include "general/scope.h"
+@@ -81,7 +82,6 @@ void SubtitleDec::start(const AVStream *stream)
+ 
+ void SubtitleDec::stop()
+ {
+-	avcodec_close(m_codecCtx);
+ 	avcodec_free_context(&m_codecCtx);
+ }
+ 
+@@ -169,11 +169,8 @@ void SubtitleDec::feedWordsOutput(float beginTime, float endTime, const char *da
+ 
+ void SubtitleDec::flush()
+ {
+-	AVPacket packet;
+-	av_init_packet(&packet);
+-	packet.data = NULL;
+-	packet.size = 0;
+-	feed(&packet);
++	Packet packet = allocatePacket();
++	feed(packet.get());
+ }
+ 
+ void SubtitleDec::discontinuity()
+diff --git a/gizmo/text/ssa.h b/gizmo/text/ssa.h
+index 66d9918..44e6713 100644
+--- a/gizmo/text/ssa.h
++++ b/gizmo/text/ssa.h
+@@ -2,6 +2,7 @@
+ #define __TEXT_SSA__
+ 
+ #include "words.h"
++#include <cstdint>
+ #include <list>
+ #include <set>
+ #include <string>
+diff --git a/gizmo/text/utf8.h b/gizmo/text/utf8.h
+index 7c3bcdb..be2af5c 100644
+--- a/gizmo/text/utf8.h
++++ b/gizmo/text/utf8.h
+@@ -1,6 +1,7 @@
+ #ifndef __UTF8_H__
+ #define __UTF8_H__
+ 
++#include <cstdint>
+ #include <string>
+ 
+ 

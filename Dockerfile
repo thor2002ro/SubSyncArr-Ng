@@ -1,32 +1,52 @@
-# Latest upstream default-branch commits checked on 2026-10-27.
+# Latest upstream default-branch commits checked on 2026-11-28.
 # Override individual commits with --build-arg when refreshing the source snapshot.
 ARG FFSUBSYNC_COMMIT=de310ac6944b8260431a48ee741e7063cec49b0f
-ARG AUTOSUBSYNC_COMMIT=b392da2713aafe6de83e08e2571198988612febc
+ARG AUTOSUBSYNC_COMMIT=50a5b547e710ae53aba39d4b8bf2ce3e07002ab3
 ARG ALASS_COMMIT=874f02d9577182752a0f969b6d6b98fd65bdf1fc
 ARG SUBSYNC_COMMIT=1ff7bc91b87fe6644250323b8add790f8a9df2f2
 
 # === Shared build tools, installed once for all engine and application builds ===
-FROM rust:1.85-bookworm AS rust-toolchain
+FROM rust:1.100-trixie AS rust-toolchain
 
-FROM node:22-bookworm AS build-base
+FROM node:26.13.1-trixie AS build-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-venv python3-dev build-essential git pkg-config \
-    libavdevice-dev libavformat-dev libavfilter-dev libavcodec-dev \
-    libswresample-dev libswscale-dev libavutil-dev \
-    libpocketsphinx-dev libsphinxbase-dev \
     && rm -rf /var/lib/apt/lists/*
+
+# === Prebuilt FFmpeg CLI, headers, and shared libraries ===
+FROM build-base AS ffmpeg-dist
+# Monthly builds are retained longer than daily builds. Pin both release assets.
+RUN case "$(dpkg --print-architecture)" in \
+      amd64) platform=linux64; digest=90a42a7d9689c031beacc3d03b139fd8243351d616988e8a74188df949fe5d08 ;; \
+      arm64) platform=linuxarm64; digest=d0a01c8a3c2e31f8613b42c2f7190869e2b87bb3044748702ec4fef71c0bd1b9 ;; \
+      *) echo "Prebuilt FFmpeg requires amd64 or arm64" >&2; exit 1 ;; \
+    esac \
+    && asset="ffmpeg-n9.0.2-39-g7adfbe40dc-$platform-gpl-shared-9.0.tar.xz" \
+    && url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/$asset" \
+    && curl -fsSL --retry 3 --retry-all-errors "$url" -o /tmp/ffmpeg.tar.xz \
+    && echo "$digest  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
+    && mkdir -p /opt/ffmpeg \
+    && tar -xJf /tmp/ffmpeg.tar.xz --strip-components=1 -C /opt/ffmpeg \
+    && rm /tmp/ffmpeg.tar.xz
 
 # === Python engine source builds ===
 FROM build-base AS subsync-builder
 ARG SUBSYNC_COMMIT
+COPY --from=ffmpeg-dist /opt/ffmpeg /opt/ffmpeg
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig LD_LIBRARY_PATH=/opt/ffmpeg/lib
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpocketsphinx-dev libsphinxbase-dev \
+    && rm -rf /var/lib/apt/lists/*
 # The fork has no assets release; use its working upstream fallback directly.
 COPY assets/subsync/config.py.template /tmp/subsync-config.py.template
+COPY assets/subsync/ffmpeg-9.patch /tmp/subsync-ffmpeg-9.patch
 RUN git init /tmp/subsync \
     && git -C /tmp/subsync remote add origin https://github.com/neck0l/subsync.git \
     && git -C /tmp/subsync fetch --depth 1 origin "$SUBSYNC_COMMIT" \
     && git -C /tmp/subsync checkout --detach FETCH_HEAD \
     && test "$(git -C /tmp/subsync rev-parse HEAD)" = "$SUBSYNC_COMMIT" \
+    && git -C /tmp/subsync apply /tmp/subsync-ffmpeg-9.patch \
     && cp /tmp/subsync-config.py.template /tmp/subsync/subsync/config.py.template \
     && python3 -m venv /opt/subsync \
     && /opt/subsync/bin/pip install --no-cache-dir /tmp/subsync \
@@ -45,7 +65,7 @@ RUN git init /tmp/ffsubsync \
     && git -C /tmp/ffsubsync checkout --detach FETCH_HEAD \
     && test "$(git -C /tmp/ffsubsync rev-parse HEAD)" = "$FFSUBSYNC_COMMIT" \
     && python3 -m venv /opt/ffsubsync \
-    && /opt/ffsubsync/bin/pip install --no-cache-dir 'setuptools<81' wheel \
+    && /opt/ffsubsync/bin/pip install --no-cache-dir setuptools wheel \
     && /opt/ffsubsync/bin/pip install --no-cache-dir --no-build-isolation /tmp/ffsubsync \
     && /opt/ffsubsync/bin/ffsubsync --help \
     && mkdir -p /opt/engine-licenses \
@@ -65,10 +85,10 @@ RUN echo '783f1c9c6a53cb48585974691c992ad762fdbd58caf468716d20bc5915e44063  /tmp
     && test "$(git -C /tmp/autosubsync rev-parse HEAD)" = "$AUTOSUBSYNC_COMMIT" \
     && cp /tmp/autosubsync-model/trained-model.json /tmp/autosubsync/trained-model.bin \
     && python3 -m venv /opt/autosubsync \
-    && /opt/autosubsync/bin/pip install --no-cache-dir 'setuptools<81' wheel \
+    && /opt/autosubsync/bin/pip install --no-cache-dir setuptools wheel \
     && /opt/autosubsync/bin/pip install --no-cache-dir --no-build-isolation /tmp/autosubsync \
     && /opt/autosubsync/bin/autosubsync --help \
-    && /opt/autosubsync/bin/python -c 'from pkg_resources import resource_filename; from autosubsync.model import load; load(resource_filename("autosubsync.main", "../trained-model.bin"))' \
+    && /opt/autosubsync/bin/python -c 'from importlib.resources import files; from autosubsync.model import load; load(files("autosubsync").joinpath("../trained-model.bin"))' \
     && mkdir -p /opt/engine-licenses \
     && cp /tmp/autosubsync/LICENSE.txt /opt/engine-licenses/autosubsync.txt \
     && cp /tmp/autosubsync-model/LICENSE.txt /opt/engine-licenses/autosubsync-model.txt \
@@ -98,14 +118,14 @@ FROM build-base AS builder
 WORKDIR /app
 COPY package*.json ./
 ENV HUSKY=0
-RUN npm install --ignore-scripts && npm rebuild better-sqlite3
+RUN npm ci --ignore-scripts
 COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 COPY public ./public
 
 # === Runtime ===
-FROM node:22-bookworm-slim
+FROM node:26.13.1-trixie-slim
 ARG FFSUBSYNC_COMMIT
 ARG AUTOSUBSYNC_COMMIT
 ARG ALASS_COMMIT
@@ -117,6 +137,7 @@ LABEL io.subsyncarr.ffsubsync.revision="$FFSUBSYNC_COMMIT" \
 
 ENV PUID=1000
 ENV PGID=1000
+ENV WEB_HOST=0.0.0.0
 ENV CRON_SCHEDULE="0 0 * * *"
 ENV NODE_OPTIONS="--max-old-space-size=512"
 # ffsubsync also installs a 'subsync' alias; the neck0l CLI must resolve first.
@@ -125,13 +146,18 @@ ENV PYTHONWARNINGS="ignore::UserWarning"
 ENV PYTHONUNBUFFERED=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg python3 libpocketsphinx3 libsphinxbase3 libsndfile1 util-linux cron curl ca-certificates \
-    && dpkgArch="$(dpkg --print-architecture)" \
-    && curl -fsSL "https://github.com/tianon/gosu/releases/download/1.17/gosu-$dpkgArch" -o /usr/local/bin/gosu \
-    && chmod +x /usr/local/bin/gosu \
-    && apt-get purge -y curl \
-    && apt-get autoremove -y \
+    python3 libpocketsphinx3 libsphinxbase3t64 libsndfile1 util-linux cron gosu ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ffmpeg-dist /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /opt/ffmpeg/bin/
+COPY --from=ffmpeg-dist /opt/ffmpeg/LICENSE.txt /usr/local/share/licenses/engines/ffmpeg.txt
+COPY --from=ffmpeg-dist /opt/ffmpeg/lib /opt/ffmpeg/lib
+RUN echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf \
+    && ldconfig \
+    && ln -s /opt/ffmpeg/bin/ffmpeg /usr/bin/ffmpeg \
+    && ln -s /opt/ffmpeg/bin/ffprobe /usr/bin/ffprobe \
+    && ffmpeg -version \
+    && ffprobe -version
 
 WORKDIR /app
 COPY --from=builder --chown=node:node /app/dist ./dist

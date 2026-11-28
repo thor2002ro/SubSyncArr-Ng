@@ -1,6 +1,7 @@
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
+import { timingSafeEqual } from 'crypto';
 import { ProcessingCoordinator } from './coordinator';
 import { StateManager } from './stateManager';
 import { join, resolve as resolvePath } from 'path';
@@ -9,22 +10,41 @@ import { getEnabledEngines, getScanConfig } from './config';
 import cronstrue from 'cronstrue';
 import parseExpression from 'cron-parser';
 
+const FILE_PAGE_SIZE = 50;
+
 export class SubsyncarrPlusServer {
   private app = express();
   private httpServer = createServer(this.app);
-  private wss = new WebSocketServer({ server: this.httpServer, path: '/ws' });
+  private wss = new WebSocketServer({ noServer: true, path: '/ws' });
+  private credentials = process.env.DASHBOARD_AUTH;
   private clients: Set<WebSocket> = new Set();
 
   constructor(
     private coordinator: ProcessingCoordinator,
     private stateManager: StateManager,
   ) {
+    if (this.credentials && !/^[^:]+:.+$/.test(this.credentials)) {
+      throw new Error('DASHBOARD_AUTH must contain a username and password separated by a colon');
+    }
     this.setupMiddleware();
     this.setupRoutes();
     this.setupWebSocket();
   }
 
+  private isAuthorized(authorization?: string): boolean {
+    if (!this.credentials) return true;
+    const match = authorization?.match(/^Basic ([A-Za-z0-9+/=]+)$/i);
+    if (!match) return false;
+    const actual = Buffer.from(match[1], 'base64');
+    const expected = Buffer.from(this.credentials);
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  }
+
   private setupMiddleware() {
+    this.app.use((req, res, next) => {
+      if (this.isAuthorized(req.headers.authorization)) return next();
+      return res.set('WWW-Authenticate', 'Basic realm="SubSyncArr-Ng"').sendStatus(401);
+    });
     this.app.use(express.json());
     this.app.use(express.static(join(__dirname, '../public')));
   }
@@ -132,14 +152,14 @@ export class SubsyncarrPlusServer {
       const currentRun = this.stateManager.getCurrentRun();
       res.json({
         currentRun,
-        files: currentRun ? this.stateManager.getFileResults(currentRun.id) : [],
+        files: currentRun ? this.stateManager.getFileResults(currentRun.id, FILE_PAGE_SIZE) : [],
         isRunning: this.coordinator.isRunning(),
       });
     });
 
     // Get run history
     this.app.get('/api/history', (req, res) => {
-      const limit = parseInt(req.query.limit as string, 10) || 50;
+      const limit = Math.max(1, Math.min(100, parseInt(req.query.limit as string, 10) || 50));
       console.log(`[${new Date().toISOString()}] GET /api/history (limit: ${limit})`);
       res.json(this.stateManager.getRunHistory(limit));
     });
@@ -147,29 +167,13 @@ export class SubsyncarrPlusServer {
     // Get specific run details
     this.app.get('/api/runs/:id', (req, res) => {
       console.log(`[${new Date().toISOString()}] GET /api/runs/${req.params.id}`);
-      const currentRun = this.stateManager.getCurrentRun();
-      const requestedId = req.params.id;
+      const offset = Number(req.query.offset ?? 0);
+      if (!Number.isSafeInteger(offset) || offset < 0) return res.status(400).json({ error: 'Invalid offset' });
+      const run = this.stateManager.getDatabase().getRun(req.params.id);
+      if (!run) return res.status(404).json({ error: 'Run not found' });
 
-      // Check current run first
-      if (currentRun && currentRun.id === requestedId) {
-        return res.json({
-          run: currentRun,
-          files: this.stateManager.getFileResults(currentRun.id),
-        });
-      }
-
-      // Check history
-      const history = this.stateManager.getRunHistory(1000);
-      const run = history.find((r) => r.id === requestedId);
-
-      if (!run) {
-        return res.status(404).json({ error: 'Run not found' });
-      }
-
-      res.json({
-        run,
-        files: this.stateManager.getFileResults(run.id),
-      });
+      const files = this.stateManager.getFileResults(run.id, FILE_PAGE_SIZE, offset);
+      res.json({ run, files, nextOffset: files.length === FILE_PAGE_SIZE ? offset + files.length : null });
     });
 
     // Get logs for a specific run
@@ -178,9 +182,7 @@ export class SubsyncarrPlusServer {
       const requestedId = req.params.id;
 
       // Check if run exists (current or historical)
-      const currentRun = this.stateManager.getCurrentRun();
-      const history = this.stateManager.getRunHistory(1000);
-      const run = currentRun?.id === requestedId ? currentRun : history.find((r) => r.id === requestedId);
+      const run = this.stateManager.getDatabase().getRun(requestedId);
 
       if (!run) {
         return res.status(404).json({ error: 'Run not found' });
@@ -251,18 +253,12 @@ export class SubsyncarrPlusServer {
     // Clear completed files
     this.app.post('/api/files/clear', (req, res) => {
       console.log(`[${new Date().toISOString()}] POST /api/files/clear`);
-      this.stateManager.clearCompletedFiles();
 
       // Broadcast updated state to all clients
       const currentRun = this.stateManager.getCurrentRun();
       this.broadcast({
         type: 'files:cleared',
-        data: {
-          currentRun,
-          files: currentRun
-            ? this.stateManager.getFileResults(currentRun.id).filter((f) => f.status === 'processing')
-            : [],
-        },
+        data: { currentRun },
       });
 
       res.json({ success: true });
@@ -276,8 +272,8 @@ export class SubsyncarrPlusServer {
     });
 
     // Get skip status for specific file
-    this.app.get('/api/skip-status/:filePath(*)', (req, res) => {
-      const filePath = decodeURIComponent(req.params.filePath);
+    this.app.get('/api/skip-status/*filePath', (req, res) => {
+      const filePath = req.params.filePath.join('/');
       console.log(`[${new Date().toISOString()}] GET /api/skip-status/${filePath.split('/').pop()}`);
 
       const skippedEngines = this.stateManager.getSkippedEngines(filePath);
@@ -312,6 +308,15 @@ export class SubsyncarrPlusServer {
   }
 
   private setupWebSocket() {
+    this.httpServer.on('upgrade', (request, socket, head) => {
+      if (!this.isAuthorized(request.headers.authorization)) {
+        socket.end(
+          'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="SubSyncArr-Ng"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+        );
+        return;
+      }
+      this.wss.handleUpgrade(request, socket, head, (ws) => this.wss.emit('connection', ws, request));
+    });
     this.wss.on('connection', (ws) => {
       console.log(`[${new Date().toISOString()}] WebSocket client connected (total: ${this.clients.size + 1})`);
       this.clients.add(ws);
@@ -323,9 +328,7 @@ export class SubsyncarrPlusServer {
           type: 'state',
           data: {
             currentRun,
-            files: currentRun ? this.stateManager.getFileResults(currentRun.id) : [],
             isRunning: this.coordinator.isRunning(),
-            fileLogs: this.coordinator.engine.getAllActiveFileLogs(),
           },
         }),
       );
@@ -365,12 +368,13 @@ export class SubsyncarrPlusServer {
     const data = JSON.stringify(message);
     this.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
-        client.send(data);
+        if (client.bufferedAmount > 1024 * 1024) client.terminate();
+        else client.send(data);
       }
     });
   }
 
-  start(port: number = 3000, host: string = '0.0.0.0') {
+  start(port: number = 3000, host: string = '127.0.0.1') {
     this.httpServer.listen(port, host, () => {
       console.log(`[${new Date().toISOString()}] SubSyncArr-Ng UI available at http://${host}:${port}`);
     });

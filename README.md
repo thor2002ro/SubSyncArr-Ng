@@ -91,9 +91,10 @@ For a non-Docker installation, build the pinned fork from source with its FFmpeg
 and PocketSphinx development dependencies (`libavdevice-dev`, `libavformat-dev`,
 `libavfilter-dev`, `libavcodec-dev`, `libswresample-dev`, `libswscale-dev`,
 `libavutil-dev`, `libpocketsphinx-dev`, `libsphinxbase-dev`, `python3-dev`,
-`pkg-config`, and a C++ compiler on Debian Bookworm). Also install `ffmpeg` for
-the ffprobe runtime command. Install SubSync in a Python venv and set
-`SUBSYNC_PYTHON` to that venv's Python interpreter. The Dockerfile
+`pkg-config`, and a C++ compiler on Debian Trixie). Also install `ffmpeg` for
+the ffprobe runtime command. Apply `assets/subsync/ffmpeg-9.patch` to the pinned
+SubSync checkout before building with FFmpeg 9 or GCC 14. Install SubSync in a
+Python venv and set `SUBSYNC_PYTHON` to that venv's Python interpreter. The Dockerfile
 contains the pinned build recipe. Check `subsync --cli --help` before enabling it;
 installing an unrelated package named `subsync` will not provide this engine.
 
@@ -157,8 +158,11 @@ build argument with a full upstream commit SHA to update an engine.
 Autosubsync omits its pretrained model from Git. Its code is built from the Git
 checkout with the upstream release's checksum-verified JSON model bundled as
 data; model provenance and license are in `assets/autosubsync/`. Python/Rust
-dependencies come from their package registries, and FFmpeg/PocketSphinx runtime
-libraries come from Debian Bookworm.
+dependencies come from their package registries. The Debian Trixie container
+uses Node.js 26 LTS and a checksum-pinned prebuilt FFmpeg 9.0 package from
+[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59)
+for amd64 and arm64. FFmpeg, ffprobe, and SubSync use the same shared libraries.
+PocketSphinx comes from Debian.
 
 ### Using Docker Compose
 
@@ -175,7 +179,7 @@ services:
     image: subsyncarr-ng:latest
     container_name: subsyncarr
     ports:
-      - '3030:3000' # Web UI accessible at http://<host>:3030
+      - '127.0.0.1:3030:3000' # Web UI at http://localhost:3030
     volumes:
       # Mount your media directories
       - /path/to/movies:/movies
@@ -200,7 +204,7 @@ services:
       - REPLACE_ORIGINAL_SUBTITLE=false
       - AUTOSUBSYNC_PARALLELISM=1
       - AUTOSUBSYNC_SKIP_FORCED=true
-      - DELETE_ORPHANED_SRT=true
+      - DELETE_ORPHANED_SRT=false
       # Optional engine overrides; omit to use automatic/default behavior:
       # - AUTOSUBSYNC_MAX_SHIFT_SECS=120
       # - ALASS_EXTRA_ARGS=--no-split --split-penalty 15
@@ -229,7 +233,7 @@ SubSync may download language models or dictionaries on first use. Keep
 `/app/data` mounted, allow time for downloads, and set `SUBSYNC_REF_LANG` when
 the selected audio stream lacks supported language metadata.
 
-Open your browser at **`http://localhost:3030`** (or your server's IP address on port `3030`).
+Open your browser at **`http://localhost:3030`**. For remote access, use an authenticated reverse proxy on the Docker host. Require authentication for both the HTTP routes and the WebSocket upgrade at `/ws`, and keep port 3030 bound to loopback. You can also set `DASHBOARD_AUTH` to `username:password` to require Basic authentication in the app for both HTTP and WebSocket requests. Use HTTPS for remote Basic authentication.
 
 ---
 
@@ -251,7 +255,7 @@ sets its own user/group IDs and timezone.
 | `MAX_CONCURRENT_SYNC_TASKS` | `1`                                   | Number of subtitle files processed concurrently. Engines execute sequentially within each file.                                                             |
 | `INCLUDE_ENGINES`           | `ffsubsync,autosubsync,alass,subsync` | Selected engines, in execution order. Names are trimmed; an unset or empty list uses all four. Set a subset explicitly when needed.                         |
 | `REPLACE_ORIGINAL_SUBTITLE` | `false`                               | Set `true` to move a successful engine output over the original subtitle. Requires exactly one selected engine; ignored when multiple engines are selected. |
-| `DELETE_ORPHANED_SRT`       | `true`                                | Deletes subtitles without a matching video and their engine-suffixed copies. Set `false` to retain them.                                                    |
+| `DELETE_ORPHANED_SRT`       | `false`                               | Deletes subtitles without a matching video and their engine-suffixed copies. Set `true` to enable it.                                                    |
 
 When upgrading from a three-engine deployment, update an explicit
 `INCLUDE_ENGINES=ffsubsync,autosubsync,alass` value to include `subsync`. A source
@@ -338,7 +342,7 @@ time for first-use asset downloads and queued invocations.
 | Variable           | Image/application default           | Description                                                                                                                                                                         |
 | :----------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WEB_PORT`         | `3000`                              | Internal HTTP/WebSocket port. Update the Compose port mapping if this changes.                                                                                                      |
-| `WEB_HOST`         | `0.0.0.0`                           | Listen address inside the container. The default supports published Docker ports.                                                                                                   |
+| `WEB_HOST`         | `0.0.0.0`                           | Listen address inside the container. Docker sets 0.0.0.0 for published ports. Outside Docker the default is loopback.                                                                                                   |
 | `PUID`             | `1000`                              | UID used by the application for mounted files. The entrypoint adjusts the `node` user and ownership of `/app/data`.                                                                 |
 | `PGID`             | `1000`                              | GID used by the application. The supplied Compose file uses `${PGID:-100}`; choose the group matching your media permissions.                                                       |
 | `TZ`               | _(not explicitly set by the image)_ | Container timezone for cron and timestamps, e.g. `Europe/Bucharest`. The Compose example sets `Europe/Rome`.                                                                        |

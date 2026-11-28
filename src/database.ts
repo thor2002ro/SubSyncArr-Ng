@@ -22,6 +22,9 @@ const FILE_RESULT_COLUMNS = `
   ) ELSE engines END AS engines
 `;
 
+const RUN_COLUMNS = `id, start_time, end_time, total_files, completed, skipped, failed,
+  total_engines, completed_engines, status, '' AS logs`;
+
 export interface Run {
   id: string;
   start_time: number;
@@ -215,7 +218,7 @@ export class SubsyncarrPlusDatabase {
   }
 
   getRun(id: string): Run | null {
-    const result = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+    const result = this.db.prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ?`).get(id);
     return result ? (result as Run) : null;
   }
 
@@ -223,7 +226,7 @@ export class SubsyncarrPlusDatabase {
     return this.db
       .prepare(
         `
-      SELECT * FROM runs
+      SELECT ${RUN_COLUMNS} FROM runs
       ORDER BY start_time DESC
       LIMIT ?
     `,
@@ -342,16 +345,21 @@ export class SubsyncarrPlusDatabase {
       .get(runId, filePath) as FileResult | undefined;
   }
 
-  getFileResults(runId: string): FileResult[] {
+  getFilePaths(runId: string): string[] {
+    return this.db.prepare('SELECT file_path FROM file_results WHERE run_id = ?').pluck().all(runId) as string[];
+  }
+
+  getFileResults(runId: string, limit = -1, offset = 0): FileResult[] {
     return this.db
       .prepare(
         `
       SELECT ${FILE_RESULT_COLUMNS} FROM file_results
       WHERE run_id = ?
-      ORDER BY created_at ASC
+      ORDER BY id ASC
+      LIMIT ? OFFSET ?
     `,
       )
-      .all(runId) as FileResult[];
+      .all(runId, limit, offset) as FileResult[];
   }
 
   // Engine failure tracking methods
