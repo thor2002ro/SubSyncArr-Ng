@@ -35,8 +35,7 @@ export interface ScanResult {
   skippedFiles: string[];
 }
 
-export async function findAllSrtFiles(config: ScanConfig): Promise<ScanResult> {
-  const engines = getEnabledEngines();
+export async function findAllSrtFiles(config: ScanConfig, engines = getEnabledEngines()): Promise<ScanResult> {
   const languages =
     process.env.SYNC_LANGUAGES?.split(',')
       .map((l) => l.trim())

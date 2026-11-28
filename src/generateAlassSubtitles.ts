@@ -1,3 +1,4 @@
+import { runSetting } from './runSettings';
 import { buildOutputPath, ProcessingResult } from './helpers';
 import { getSuffixConfig, getAlassExtraArgs } from './config';
 import { parseCliArguments } from './cliArguments';
@@ -9,8 +10,19 @@ export async function generateAlassSubtitles(
   onLog?: (chunk: string) => void,
 ): Promise<ProcessingResult> {
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().alass);
-  return runSyncEngine(srtPath, outputPath, onLog, (inputPath) => ({
-    file: 'alass',
-    args: [videoPath, inputPath, outputPath, ...parseCliArguments(getAlassExtraArgs())],
-  }));
+  return runSyncEngine(srtPath, outputPath, onLog, (inputPath) => {
+    const penalty = runSetting('alassSplitPenalty');
+    const noSplit = runSetting('alassNoSplit');
+    const configured = parseCliArguments(getAlassExtraArgs());
+    const penaltyOption = /^(--split-penalty|-p)$/;
+    const args = configured.filter(
+      (arg, index) =>
+        (noSplit === undefined || !['--no-split', '-l'].includes(arg)) &&
+        (penalty === undefined ||
+          (!/^(--split-penalty(?:=|$)|-p(?:[=0-9.]|$))/.test(arg) && !penaltyOption.test(configured[index - 1] || ''))),
+    );
+    if (penalty !== undefined) args.push('--split-penalty', String(penalty));
+    if (noSplit) args.push('--no-split');
+    return { file: 'alass', args: [videoPath, inputPath, outputPath, ...args] };
+  });
 }

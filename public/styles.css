@@ -1992,3 +1992,37 @@ button:disabled {
     scroll-behavior: auto !important;
   }
 }
+
+#runSettingsModal .modal-content {
+  max-height: 85vh;
+  overflow: auto;
+}
+
+#runSettingsScope,
+#runSettingsError,
+#runSettingsFields {
+  margin: 0 1rem 1rem;
+}
+
+#runSettingsFields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+  gap: 0.75rem;
+}
+
+#runSettingsFields fieldset {
+  min-width: 0;
+  border: 1px solid currentColor;
+  border-radius: 0.5rem;
+}
+
+#runSettingsFields label {
+  display: block;
+  margin: 0.4rem 0;
+}
+
+#runSettingsFields input:not([type='checkbox']),
+#runSettingsFields select {
+  display: block;
+  width: 100%;
+}

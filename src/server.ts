@@ -1,3 +1,4 @@
+import { parseRunSettings, RUN_FIELDS } from './runSettings';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
@@ -6,7 +7,7 @@ import { ProcessingCoordinator } from './coordinator';
 import { StateManager } from './stateManager';
 import { join, resolve as resolvePath } from 'path';
 import * as fs from 'fs';
-import { getEnabledEngines, getScanConfig } from './config';
+import { DEFAULT_ENGINES, getEnabledEngines, getScanConfig } from './config';
 import cronstrue from 'cronstrue';
 import parseExpression from 'cron-parser';
 
@@ -193,30 +194,72 @@ export class SubsyncarrPlusServer {
       res.json({ logs });
     });
 
-    // Start a new run
+    this.app.get('/api/run/settings', (_req, res) => {
+      res.json({
+        fields: RUN_FIELDS,
+        engines: DEFAULT_ENGINES,
+        defaultEngines: getEnabledEngines(),
+        active: this.coordinator.getActiveSettings(),
+        isRunning: this.coordinator.isRunning(),
+      });
+    });
+
+    this.app.put('/api/run/:id/settings', (req, res) => {
+      if (this.coordinator.getActiveSettings()?.runId !== req.params.id) {
+        return res.status(409).json({ error: 'This run is no longer active' });
+      }
+      try {
+        const settings = parseRunSettings(req.body);
+        if (settings.engines !== undefined || settings.concurrency !== undefined) {
+          return res.status(400).json({ error: 'Enabled engines and concurrency are locked after launch' });
+        }
+        this.coordinator.updateActiveSettings(settings);
+        return res.json({ success: true });
+      } catch (error) {
+        return res.status(400).json({ error: (error as Error).message });
+      }
+    });
+
     this.app.post('/api/run/start', async (req, res) => {
-      const { paths } = req.body;
-      console.log(
-        `[${new Date().toISOString()}] POST /api/run/start${paths ? ` (custom paths: ${paths.join(', ')})` : ' (default paths)'}`,
-      );
+      if (this.coordinator.isRunning()) {
+        return res.status(409).json({ error: 'A run is already in progress' });
+      }
+
+      let settings;
+      let config;
+      try {
+        const { paths, settings: requestedSettings } = req.body ?? {};
+        settings = parseRunSettings(requestedSettings);
+        if (paths != null) {
+          if (!Array.isArray(paths) || !paths.length || paths.some((path) => typeof path !== 'string')) {
+            return res.status(400).json({ error: 'Select at least one scan folder' });
+          }
+          const defaults = getScanConfig();
+          const roots = defaults.includePaths
+            .filter((root) => fs.existsSync(root))
+            .map((root) => fs.realpathSync(root));
+          const includePaths = [...new Set<string>(paths.map((path) => resolvePath(path)))];
+          if (
+            includePaths
+              .map((path) => fs.realpathSync(path))
+              .some(
+                (path) =>
+                  !fs.statSync(path).isDirectory() ||
+                  !roots.some((root) => path === root || path.startsWith(root.endsWith('/') ? root : root + '/')),
+              )
+          ) {
+            return res.status(400).json({ error: 'Scan folders must be within configured roots' });
+          }
+          config = { includePaths, excludePaths: defaults.excludePaths };
+        }
+      } catch (error) {
+        return res.status(400).json({ error: (error as Error).message });
+      }
 
       try {
-        if (this.coordinator.isRunning()) {
-          console.log(`[${new Date().toISOString()}] Request rejected: Run already in progress`);
-          return res.status(409).json({ error: 'A run is already in progress' });
-        }
-
-        const config = paths ? { includePaths: paths, excludePaths: [] } : undefined;
-
-        const runId = await this.coordinator.startRun(config);
-        res.json({ runId });
+        return res.json({ runId: await this.coordinator.startRun(config, settings) });
       } catch (error) {
-        console.log(
-          `[${new Date().toISOString()}] Error starting run: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        );
-        res.status(500).json({
-          error: error instanceof Error ? error.message : 'Unknown error',
-        });
+        return res.status(500).json({ error: (error as Error).message });
       }
     });
 

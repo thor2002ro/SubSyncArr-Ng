@@ -1,3 +1,4 @@
+import { RunSettings } from './runSettings';
 import { ProcessingEngine } from './processingEngine';
 import { StateManager } from './stateManager';
 import { getEnabledEngines, ScanConfig } from './config';
@@ -6,7 +7,7 @@ import { once } from 'events';
 
 export class ProcessingCoordinator {
   private processingPromise: Promise<void> | null = null;
-  private enabledEngines: string[];
+  private runSettings: RunSettings = {};
   private currentRunId: string | null = null;
   private stopRequested: boolean = false;
 
@@ -14,8 +15,6 @@ export class ProcessingCoordinator {
     public engine: ProcessingEngine,
     private stateManager: StateManager,
   ) {
-    this.enabledEngines = getEnabledEngines();
-
     // Inject stateManager into engine so it can check skip status
     this.engine.stateManager = this.stateManager;
 
@@ -30,7 +29,11 @@ export class ProcessingCoordinator {
     });
 
     this.engine.on('run:files_found', (files: string[], skippedCount: number, skippedFiles: string[] = []) => {
-      this.currentRunId = this.stateManager.startRun(files.length, this.enabledEngines, skippedCount);
+      this.currentRunId = this.stateManager.startRun(
+        files.length,
+        this.runSettings.engines ?? getEnabledEngines(),
+        skippedCount,
+      );
 
       // Record pre-skipped files in database so they are visible when viewing skipped files in UI
       if (skippedFiles.length > 0) {
@@ -114,13 +117,14 @@ export class ProcessingCoordinator {
     });
   }
 
-  async startRun(config?: ScanConfig): Promise<string> {
+  async startRun(config?: ScanConfig, settings: RunSettings = {}): Promise<string> {
     if (this.processingPromise) {
       console.log(`[${new Date().toISOString()}] Cannot start run: Another run is already in progress`);
       throw new Error('A run is already in progress');
     }
 
     console.log(`[${new Date().toISOString()}] Starting new processing run...`);
+    this.runSettings = { ...settings, engines: settings.engines ?? getEnabledEngines() };
     this.engine.reset();
     this.currentRunId = null;
     this.stopRequested = false;
@@ -134,10 +138,11 @@ export class ProcessingCoordinator {
     // Suppress unhandled rejection when we abort this promise
     runStartedPromise.catch(() => {});
 
-    const processPromise = this.engine.processRun(config);
+    const processPromise = this.engine.processRun(config, () => this.runSettings);
 
     this.processingPromise = processPromise.finally(() => {
       this.processingPromise = null;
+      this.runSettings = {};
       const run = this.stateManager.getCurrentRun();
       if (run) {
         console.log(
@@ -201,6 +206,15 @@ export class ProcessingCoordinator {
 
     // Mark run as cancelled
     this.stateManager.cancelRun(run.id);
+  }
+
+  getActiveSettings() {
+    return this.isRunning() && this.currentRunId ? { runId: this.currentRunId, settings: this.runSettings } : null;
+  }
+
+  updateActiveSettings(settings: RunSettings): void {
+    const { concurrency, engines } = this.runSettings;
+    this.runSettings = { ...settings, concurrency, engines };
   }
 
   isRunning(): boolean {

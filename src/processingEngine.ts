@@ -1,3 +1,4 @@
+import { RunSettings, withRunSettings } from './runSettings';
 import EventEmitter from 'events';
 import { existsSync, renameSync, unlinkSync } from 'fs';
 import { ScanConfig, getEnabledEngines, getScanConfig, getSuffixConfig } from './config';
@@ -72,12 +73,16 @@ export class ProcessingEngine extends EventEmitter {
     this.logBuffer = [];
   }
 
-  async processRun(config?: ScanConfig): Promise<void> {
+  async processRun(config?: ScanConfig, settings: () => RunSettings = () => ({})): Promise<void> {
+    const initial = settings();
+    this.enabledEngines = initial.engines ?? getEnabledEngines();
+    this.maxConcurrent = Number(initial.concurrency ?? parseInt(process.env.MAX_CONCURRENT_SYNC_TASKS || '1', 10)) || 1;
+    this.replaceOriginalSubtitle = this.replaceOriginalRequested && this.enabledEngines.length === 1;
     const scanConfig = config || getScanConfig();
     this.log(`[${new Date().toISOString()}] Scanning for subtitle files...`);
     this.log(`[${new Date().toISOString()}] Scan paths: ${JSON.stringify(scanConfig.includePaths)}`);
 
-    const { files: srtFiles, skippedCount, skippedFiles } = await findAllSrtFiles(scanConfig);
+    const { files: srtFiles, skippedCount, skippedFiles } = await findAllSrtFiles(scanConfig, this.enabledEngines);
     this.emit('run:files_found', srtFiles, skippedCount, skippedFiles);
     this.log(
       `[${new Date().toISOString()}] Found ${srtFiles.length} subtitle files to process (${skippedCount} already synced)`,
@@ -96,7 +101,7 @@ export class ProcessingEngine extends EventEmitter {
     const worker = async (): Promise<void> => {
       while (nextIndex < srtFiles.length) {
         const file = srtFiles[nextIndex++];
-        await this.processFile(file);
+        await withRunSettings(settings(), () => this.processFile(file));
       }
     };
 

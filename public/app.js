@@ -437,11 +437,20 @@ class SubsyncarrPlusClient {
     }
 
     document.getElementById('startRun').addEventListener('click', () => {
-      this.startRun();
+      this.openRunSettings();
     });
 
     document.getElementById('startCustom').addEventListener('click', () => {
       this.openPicker();
+    });
+
+    document.getElementById('editRunSettings').addEventListener('click', () => this.openRunSettings(null, true));
+    for (const id of ['closeRunSettings', 'cancelRunSettings']) {
+      document.getElementById(id).addEventListener('click', () => this.closeModal('runSettingsModal'));
+    }
+    document.getElementById('runSettingsForm').addEventListener('submit', (event) => {
+      event.preventDefault();
+      this.submitRunSettings();
     });
 
     document.getElementById('stopRun').addEventListener('click', () => {
@@ -463,7 +472,7 @@ class SubsyncarrPlusClient {
       }
       const paths = this.selectedPaths.slice();
       this.closePicker();
-      this.startRun(paths);
+      this.openRunSettings(paths);
     });
 
     // Close modal when clicking outside
@@ -785,20 +794,119 @@ class SubsyncarrPlusClient {
     );
   }
 
-  async startRun(paths = null) {
+  async openRunSettings(paths = null, editActive = false) {
+    this.openModal('runSettingsModal');
+    const scope = document.getElementById('runSettingsScope');
+    const fields = document.getElementById('runSettingsFields');
+    const error = document.getElementById('runSettingsError');
+    const submit = document.getElementById('submitRunSettings');
+    scope.textContent = 'Loading settings…';
+    fields.replaceChildren();
+    error.textContent = '';
+    submit.disabled = true;
     try {
-      const response = await fetch('/api/run/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths }),
-      });
+      const response = await fetch('/api/run/settings');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      const active = editActive ? data.active : null;
+      if ((editActive && !active) || (!editActive && data.isRunning))
+        throw new Error('Run status changed. Reopen settings.');
+      this.runSettingsRequest = { paths, active };
+      scope.textContent = active
+        ? 'Changes apply to files still in the queue. Blank fields use the configured defaults.'
+        : 'Check the engines you want to run, then start the scan. These choices apply only to this run.';
+      submit.textContent = active ? 'Save settings' : 'Start run';
 
-      if (!response.ok) {
-        const error = await response.json();
-        alert(`Failed to start run: ${error.error}`);
+      const engines = document.createElement('fieldset');
+      const legend = document.createElement('legend');
+      legend.textContent = active ? 'Enabled engines' : 'Choose engines for this run';
+      engines.append(legend);
+      for (const engine of data.engines) {
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.name = 'engines';
+        input.value = engine;
+        input.checked = (active?.settings.engines ?? data.defaultEngines).includes(engine);
+        input.disabled = !!active;
+        const label = document.createElement('label');
+        label.append(input, engine);
+        engines.append(label);
       }
-    } catch (error) {
-      alert(`Failed to start run: ${error.message}`);
+      fields.append(engines);
+
+      for (const [group, options] of Object.entries(data.fields)) {
+        const panel = document.createElement('fieldset');
+        const heading = document.createElement('legend');
+        heading.textContent = group === 'general' ? 'Run' : group;
+        panel.append(heading);
+        for (const [name, title, type, min, max] of options) {
+          const label = document.createElement('label');
+          const control = document.createElement(type === 'boolean' || type === 'speech' ? 'select' : 'input');
+          control.name = name;
+          control.dataset.type = type;
+          if (control.tagName === 'SELECT') {
+            control.add(new Option('Configured default', ''));
+            const choices = type === 'boolean' ? ['true', 'false'] : ['sphinx', 'vosk', 'whisper'];
+            for (const choice of choices) {
+              control.add(new Option(choice === 'true' ? 'Yes' : choice === 'false' ? 'No' : choice, choice));
+            }
+          } else {
+            control.type = type === 'language' ? 'text' : 'number';
+            control.placeholder = 'Configured default';
+            if (type !== 'language') {
+              control.min = min;
+              control.max = max;
+              control.step = type === 'integer' ? '1' : 'any';
+            } else {
+              control.maxLength = 32;
+            }
+          }
+          control.value = active?.settings[name] ?? '';
+          control.disabled = !!active && name === 'concurrency';
+          label.append(title, control);
+          panel.append(label);
+        }
+        fields.append(panel);
+      }
+      submit.disabled = false;
+    } catch (failure) {
+      scope.textContent = '';
+      error.textContent = failure.message;
+    }
+  }
+
+  async submitRunSettings() {
+    const { active, paths } = this.runSettingsRequest;
+    const fields = document.getElementById('runSettingsFields');
+    const settings = {};
+    if (!active)
+      settings.engines = [...fields.querySelectorAll('input[name="engines"]:checked')].map((input) => input.value);
+    for (const input of fields.querySelectorAll('[data-type]:not(:disabled)')) {
+      if (input.value === '') continue;
+      const type = input.dataset.type;
+      settings[input.name] =
+        type === 'boolean' ? input.value === 'true' : input.type === 'number' ? Number(input.value) : input.value;
+    }
+
+    const submit = document.getElementById('submitRunSettings');
+    const error = document.getElementById('runSettingsError');
+    submit.disabled = true;
+    error.textContent = '';
+    try {
+      const response = await fetch(
+        active ? `/api/run/${encodeURIComponent(active.runId)}/settings` : '/api/run/start',
+        {
+          method: active ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(active ? settings : { paths, settings }),
+        },
+      );
+      if (!response.ok) throw new Error((await response.json()).error || `HTTP ${response.status}`);
+      this.closeModal('runSettingsModal');
+    } catch (failure) {
+      error.textContent = failure.message;
+    } finally {
+      submit.disabled = false;
     }
   }
 
@@ -1012,7 +1120,9 @@ class SubsyncarrPlusClient {
     document.getElementById('stopRun').classList.toggle('hidden', !this.state.isRunning);
     document.getElementById('startRun').classList.toggle('hidden', this.state.isRunning);
     document.getElementById('startCustom').classList.toggle('hidden', this.state.isRunning);
-    for (const id of ['startRun', 'startCustom', 'stopRun']) document.getElementById(id).disabled = !this.connected;
+    document.getElementById('editRunSettings').classList.toggle('hidden', !this.state.isRunning);
+    for (const id of ['startRun', 'startCustom', 'stopRun', 'editRunSettings'])
+      document.getElementById(id).disabled = !this.connected;
     document.getElementById('viewCurrentRunLogs').disabled = !this.getDisplayRun();
     document.getElementById('clearCompleted').disabled = !this.getDisplayFiles().some((file) =>
       ['completed', 'skipped', 'error'].includes(file.status),

@@ -75,7 +75,8 @@
           <button id="startCustom" class="btn" type="button">
             <svg aria-hidden="true"><use href="#folder" /></svg>Scan specific path</button
           ><button id="startRun" class="btn primary" type="button">
-            <svg aria-hidden="true"><use href="#play" /></svg>Start full run</button
+            <svg aria-hidden="true"><use href="#play" /></svg>Configure full run</button
+          ><button id="editRunSettings" class="btn hidden" type="button">Edit run settings</button
           ><button id="stopRun" class="btn stop hidden" type="button">
             <svg aria-hidden="true"><use href="#stop" /></svg>Stop run
           </button>
@@ -369,9 +370,25 @@
         </div>
         <div class="modal-actions">
           <button id="cancelCustom" class="btn btn-secondary">Cancel</button>
-          <button id="submitCustom" class="btn btn-primary">Start Scan</button>
+          <button id="submitCustom" class="btn btn-primary">Choose engines and settings</button>
         </div>
       </div>
+    </div>
+
+    <div id="runSettingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="runSettingsTitle">
+      <form id="runSettingsForm" class="modal-content">
+        <div class="modal-header">
+          <h3 id="runSettingsTitle">Run settings</h3>
+          <button id="closeRunSettings" class="btn-close" type="button" aria-label="Close dialog">&times;</button>
+        </div>
+        <p id="runSettingsScope"></p>
+        <div id="runSettingsFields"></div>
+        <p id="runSettingsError" role="alert"></p>
+        <div class="modal-actions">
+          <button id="cancelRunSettings" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="submitRunSettings" class="btn btn-primary" type="submit">Start run</button>
+        </div>
+      </form>
     </div>
 
     <div id="fileListModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="fileListTitle">

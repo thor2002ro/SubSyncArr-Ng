@@ -325,6 +325,16 @@ environment:
   - SUBSYNC_JOBS=1
 ```
 
+### Temporary run settings
+
+Use **Configure full run** or **Scan specific path** to choose engines, file concurrency,
+engine timeouts, and per-engine tuning. During a run, **Edit run settings**
+applies tuning changes to files still in the queue. Scan folders, enabled
+engines, and file concurrency are set at launch. Blank fields use the configured
+defaults. Existing synchronized outputs are still skipped, and scheduled runs
+continue to use their configured defaults. Vosk and Whisper require a SubSync
+build with the corresponding backend.
+
 ### Engine timeouts
 
 | Variable                 | Default   | Description                                                                                                        |
@@ -414,7 +424,7 @@ same container paths used by `SCAN_PATHS` and `DB_PATH`.
 The dashboard presents run status and engine details together:
 
 1. **Overview and controls**: Connection status, update age, persistent light/dark
-   theme, **Start full run**, **Scan specific path**, and **Stop run**. The folder
+   theme, **Configure full run**, **Scan specific path**, and **Stop run**. The folder
    picker browses configured scan roots and supports multiple selections.
 2. **Run summary**: Files to process, active/queued files, completed/skipped/failed
    counts, and run duration. Files to process excludes pre-synchronized files;

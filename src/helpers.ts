@@ -1,3 +1,4 @@
+import { runSetting } from './runSettings';
 import { spawn } from 'child_process';
 import { basename, dirname, join } from 'path';
 import { statSync } from 'fs';
@@ -30,6 +31,8 @@ export interface ProcessingResult {
 
 export function getTimeoutMs(): number {
   // Support both SYNC_TIMEOUT (seconds) and SYNC_ENGINE_TIMEOUT_MS (milliseconds)
+  const override = runSetting('timeout');
+  if (typeof override === 'number') return override * 1000;
   const seconds = process.env.SYNC_TIMEOUT;
   if (seconds) {
     const val = parseInt(seconds, 10);

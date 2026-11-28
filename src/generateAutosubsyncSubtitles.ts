@@ -1,3 +1,4 @@
+import { runSetting } from './runSettings';
 import { buildOutputPath, ProcessingResult } from './helpers';
 import { getSuffixConfig } from './config';
 import { runSyncEngine } from './runSyncEngine';
@@ -11,7 +12,8 @@ export async function generateAutosubsyncSubtitles(
   videoPath: string,
   onLog?: (chunk: string) => void,
 ): Promise<ProcessingResult> {
-  if (isForcedSubtitle(srtPath) && process.env.AUTOSUBSYNC_SKIP_FORCED !== 'false') {
+  const maxShift = runSetting('autoMaxShift') ?? process.env.AUTOSUBSYNC_MAX_SHIFT_SECS;
+  if (isForcedSubtitle(srtPath) && (runSetting('autoSkipForced') ?? process.env.AUTOSUBSYNC_SKIP_FORCED !== 'false')) {
     return {
       success: true,
       message: 'Skipped: autosubsync does not support forced subtitles (sparse dialogue)',
@@ -23,8 +25,8 @@ export async function generateAutosubsyncSubtitles(
     file: 'autosubsync',
     args: [
       '--parallelism',
-      process.env.AUTOSUBSYNC_PARALLELISM || '1',
-      ...(process.env.AUTOSUBSYNC_MAX_SHIFT_SECS ? ['--max_shift_secs', process.env.AUTOSUBSYNC_MAX_SHIFT_SECS] : []),
+      String(runSetting('autoJobs') ?? (process.env.AUTOSUBSYNC_PARALLELISM || '1')),
+      ...(maxShift !== undefined && maxShift !== '' ? ['--max_shift_secs', String(maxShift)] : []),
       videoPath,
       inputPath,
       outputPath,

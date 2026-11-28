@@ -1,3 +1,4 @@
+import { runSetting } from './runSettings';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { link, mkdtemp, rm } from 'fs/promises';
@@ -101,27 +102,29 @@ export async function generateSubsyncSubtitles(
   try {
     // Read the original name: encoding normalization can replace it with input.srt.
     const languageTag = basename(srtPath).match(/\.([a-z]{2,3})(?:\.(?:forced|sdh|cc|hi))*\.srt$/i)?.[1];
-    const subLang = process.env.SUBSYNC_SUB_LANG
-      ? getSubsyncLanguage(process.env.SUBSYNC_SUB_LANG)
+    const configuredSubLang = String(runSetting('subtitleLanguage') ?? process.env.SUBSYNC_SUB_LANG ?? '');
+    const configuredRefLang = String(runSetting('refLanguage') ?? process.env.SUBSYNC_REF_LANG ?? '');
+    const subLang = configuredSubLang
+      ? getSubsyncLanguage(configuredSubLang)
       : languageTag
         ? getSubsyncLanguage(languageTag)
         : undefined;
-    let refLang = process.env.SUBSYNC_REF_LANG ? getSubsyncLanguage(process.env.SUBSYNC_REF_LANG) : undefined;
-    if (process.env.SUBSYNC_SUB_LANG && !subLang) {
+    let refLang = configuredRefLang ? getSubsyncLanguage(configuredRefLang) : undefined;
+    if (configuredSubLang && !subLang) {
       throw new Error(`SUBSYNC_SUB_LANG is unsupported by SubSync: ${process.env.SUBSYNC_SUB_LANG}`);
     }
-    if (process.env.SUBSYNC_REF_LANG && !refLang) {
+    if (configuredRefLang && !refLang) {
       throw new Error(`SUBSYNC_REF_LANG is unsupported by SubSync: ${process.env.SUBSYNC_REF_LANG}`);
     }
-    const speechEngine = process.env.SUBSYNC_SPEECH_ENGINE || 'sphinx';
+    const speechEngine = String(runSetting('speechEngine') ?? (process.env.SUBSYNC_SPEECH_ENGINE || 'sphinx'));
     if (!['sphinx', 'vosk', 'whisper'].includes(speechEngine)) {
       throw new Error('SUBSYNC_SPEECH_ENGINE must be sphinx, vosk, or whisper');
     }
-    const jobs = process.env.SUBSYNC_JOBS || '1';
+    const jobs = String(runSetting('subJobs') ?? (process.env.SUBSYNC_JOBS || '1'));
     if (!/^[1-9]\d*$/.test(jobs) || !Number.isSafeInteger(Number(jobs))) {
       throw new Error('SUBSYNC_JOBS must be a positive integer');
     }
-    const refStream = process.env.SUBSYNC_REF_STREAM;
+    const refStream = String(runSetting('refStream') ?? process.env.SUBSYNC_REF_STREAM ?? '');
     if (refStream && !/^[1-9]\d*$/.test(refStream)) {
       throw new Error('SUBSYNC_REF_STREAM must be a positive, 1-based stream number');
     }
