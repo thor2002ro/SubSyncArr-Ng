@@ -29,6 +29,9 @@ fi
 mkdir -p /app/data/subsync
 chown -R node:node /app/data
 
+gosu node timeout 8 /opt/subsync/bin/python /app/dist/subsyncBridge.py --startup-report 2>/dev/null ||
+  echo "Startup diagnostic could not complete" >&2
+
 case "${SUBSYNC_SPEECH_ENGINE:-sphinx}" in
   vosk|whisper)
     gosu node timeout 180 /opt/subsync/bin/python /app/dist/subsyncBridge.py --prepare-models \

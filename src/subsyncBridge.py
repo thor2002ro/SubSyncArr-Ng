@@ -94,8 +94,86 @@ def prepare_startup_models(lock_path):
     return 0
 
 
+def report_startup():
+    settings = {
+        'Run defaults': {
+            'INCLUDE_ENGINES': 'ffsubsync,autosubsync,alass,subsync',
+            'MAX_CONCURRENT_SYNC_TASKS': '1',
+            'SCAN_PATHS': '/scan_dir',
+            'EXCLUDE_PATHS': None,
+            'SYNC_LANGUAGES': None,
+            'SYNC_TIMEOUT': None,
+            'SYNC_ENGINE_TIMEOUT_MS': None,
+            'REPLACE_ORIGINAL_SUBTITLE': None,
+            'DELETE_ORPHANED_SRT': None,
+        },
+        'Engine settings': {
+            'SUBSYNC_SPEECH_ENGINE': 'sphinx',
+            'SUBSYNC_JOBS': '1',
+            'SUBSYNC_REF_LANG': None,
+            'SUBSYNC_REF_STREAM': None,
+            'SUBSYNC_SUB_LANG': None,
+            'SUBSYNC_WHISPER_GPU': '0',
+            'GGML_VK_VISIBLE_DEVICES': None,
+            'AUTOSUBSYNC_PARALLELISM': None,
+            'AUTOSUBSYNC_MAX_SHIFT_SECS': None,
+            'AUTOSUBSYNC_SKIP_FORCED': None,
+            'ALASS_EXTRA_ARGS': None,
+            'ALASS_SUFFIX': None,
+            'AUTOSUBSYNC_SUFFIX': None,
+            'FFSUBSYNC_SUFFIX': None,
+            'SUBSYNC_SUFFIX': None,
+        },
+        'Service settings': {
+            key: None for key in (
+                'WEB_HOST', 'WEB_PORT', 'CRON_SCHEDULE', 'TZ', 'DB_PATH', 'NODE_OPTIONS',
+                'LOG_BUFFER_SIZE', 'RETENTION_KEEP_RUNS_DAYS', 'RETENTION_TRIM_LOGS_DAYS',
+                'RETENTION_MAX_LOG_SIZE', 'RETENTION_CLEANUP_INTERVAL_HOURS',
+                'FFSUBSYNC_PYTHON', 'SUBSYNC_PYTHON', 'SUBSYNC_FFPROBE_PATH', 'SUBSYNC_LOCK_PATH',
+            )
+        },
+    }
+    for title, options in settings.items():
+        values = {key: os.environ.get(key) or default for key, default in options.items()}
+        print(f'{title}: {json.dumps({key: value for key, value in values.items() if value is not None})}',
+              flush=True)
+    auth = 'enabled' if os.environ.get('DASHBOARD_AUTH') else 'disabled'
+    print(f'Container user: UID={os.getuid()} GID={os.getgid()} · Dashboard auth: {auth}', flush=True)
+
+    enabled = os.environ.get('SUBSYNC_WHISPER_GPU') == '1'
+    devices = sorted(path for path in Path('/dev/dri').glob('renderD*') if path.is_char_device())
+    if not enabled and not devices:
+        return
+    access = ', '.join(f'{path} ({"accessible" if os.access(path, os.R_OK | os.W_OK) else "permission denied"})'
+                       for path in devices) or 'none mounted'
+    print(f'Whisper Vulkan: {"enabled" if enabled else "disabled"} · Render nodes: {access}', flush=True)
+
+    from ctypes import CDLL, byref, c_int, c_size_t, c_void_p, create_string_buffer
+
+    vulkan = CDLL('libggml-vulkan.so.0')
+    vulkan.ggml_backend_vk_reg.restype = c_void_p
+    vulkan.ggml_backend_vk_get_device_count.restype = c_int
+    if not vulkan.ggml_backend_vk_reg():
+        print('Whisper Vulkan: backend initialization failed')
+        return
+    count = vulkan.ggml_backend_vk_get_device_count()
+    if not count:
+        print('Whisper Vulkan: no compatible device found; Whisper will use CPU')
+        return
+    for index in range(count):
+        name = create_string_buffer(256)
+        free, total = c_size_t(), c_size_t()
+        vulkan.ggml_backend_vk_get_device_description(index, name, c_size_t(len(name)))
+        vulkan.ggml_backend_vk_get_device_memory(index, byref(free), byref(total))
+        print(f'Whisper Vulkan{index}: {name.value.decode(errors="replace")} '
+              f'({free.value // (1024 ** 2)} MiB free / {total.value // (1024 ** 2)} MiB total)')
+
+
 def main():
     args = sys.argv[1:]
+    if args[0] == '--startup-report':
+        report_startup()
+        return 0
     notify_ready = args[0] == '--notify-ready'
     startup = args[0] == '--prepare-models'
     if notify_ready or startup:
