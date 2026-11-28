@@ -86,9 +86,10 @@ RUN git init /tmp/subsync \
     && cp /tmp/subsync-config.py.template /tmp/subsync/subsync/config.py.template \
     && python3 -m venv /opt/subsync \
     && WITH_VOSK=1 VOSK_DIR=/opt/speech WITH_WHISPER=1 WHISPER_DIR=/opt/speech \
-       /opt/subsync/bin/pip install --no-cache-dir /tmp/subsync \
+       /opt/subsync/bin/pip install --no-cache-dir /tmp/subsync deep-translator==1.11.4 'deepl>=1.18,<2' \
     && /opt/subsync/bin/python -c 'from subsync import config; assert config.assetsurl == "https://github.com/sc0ty/subsync/releases/download/assets/assets.json"' \
     && /opt/subsync/bin/python -c 'import gizmo; assert all(hasattr(gizmo, name) for name in ("Demux", "SpeechRecognition", "VoskSpeechRecognition", "WhisperSpeechRecognition"))' \
+    && /opt/subsync/bin/python -c 'from deep_translator import GoogleTranslator; import deepl' \
     && /opt/subsync/bin/subsync --cli --help \
     && mkdir -p /opt/engine-licenses \
     && cp /tmp/subsync/LICENSE /opt/engine-licenses/subsync.txt \

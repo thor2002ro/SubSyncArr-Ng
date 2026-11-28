@@ -169,8 +169,46 @@ def report_startup():
               f'({free.value // (1024 ** 2)} MiB free / {total.value // (1024 ** 2)} MiB total)')
 
 
+def translate_srt(source, destination, target, provider):
+    import pysubs2
+    from subsync.synchro.translate import deeplCode
+
+    subtitles = pysubs2.load(source, encoding='utf-8')
+    cues = [cue for cue in subtitles if not cue.is_comment and cue.plaintext.strip()]
+    texts = list(dict.fromkeys(cue.plaintext.strip() for cue in cues))
+    if not texts:
+        raise ValueError('No subtitle text to translate')
+    if provider == 'deepl':
+        import deepl
+
+        client = getattr(deepl, 'DeepLClient', deepl.Translator)(os.environ['DEEPL_AUTH_KEY'].strip())
+        translations = [
+            result.text
+            for offset in range(0, len(texts), 40)
+            for result in client.translate_text(texts[offset:offset + 40],
+                                                target_lang=deeplCode(target, is_target=True))
+        ]
+    else:
+        from deep_translator import GoogleTranslator
+
+        translations = GoogleTranslator(source='auto', target=target).translate_batch(texts)
+    if len(texts) != len(translations) or any(not text or not text.strip() for text in translations):
+        raise ValueError('Incomplete translation response')
+    mapping = dict(zip(texts, translations))
+    for cue in cues:
+        cue.plaintext = mapping[cue.plaintext.strip()]
+    subtitles.save(destination, encoding='utf-8', format_='srt')
+
+
 def main():
     args = sys.argv[1:]
+    if args[0] == '--translate-srt':
+        try:
+            translate_srt(*args[1:])
+        except Exception as error:
+            print(f'Subtitle translation failed ({type(error).__name__})', file=sys.stderr)
+            return 1
+        return 0
     if args[0] == '--startup-report':
         report_startup()
         return 0

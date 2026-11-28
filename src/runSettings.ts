@@ -2,6 +2,41 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { DEFAULT_ENGINES } from './config';
 import { getSubsyncLanguage } from './subsyncLanguages';
 
+export const TRANSLATION_LANGUAGES = [
+  'ar',
+  'bg',
+  'cs',
+  'da',
+  'de',
+  'el',
+  'en',
+  'es',
+  'et',
+  'fi',
+  'fr',
+  'hu',
+  'id',
+  'it',
+  'ja',
+  'ko',
+  'lt',
+  'lv',
+  'nl',
+  'pl',
+  'pt',
+  'ro',
+  'ru',
+  'sk',
+  'sl',
+  'sv',
+  'tr',
+  'uk',
+];
+
+export function translationProviders(): string[] {
+  return process.env.DEEPL_AUTH_KEY?.trim() ? ['google', 'deepl'] : ['google'];
+}
+
 export const RUN_FIELDS = {
   general: [
     ['concurrency', 'Concurrent files', 'integer', 1, 32],
@@ -26,6 +61,8 @@ export const RUN_FIELDS = {
     ['refLanguage', 'Reference language', 'language'],
     ['subtitleLanguage', 'Subtitle language', 'language'],
     ['speechEngine', 'Speech engine', 'speech'],
+    ['translateTo', 'Translate to', 'translationLanguage'],
+    ['translateProvider', 'Translation provider', 'translationProvider'],
   ],
 } as const;
 
@@ -67,6 +104,8 @@ export function parseRunSettings(input: unknown): RunSettings {
     if (
       (type === 'boolean' && typeof value === 'boolean') ||
       (type === 'speech' && ['sphinx', 'vosk', 'whisper'].includes(value)) ||
+      (type === 'translationLanguage' && typeof value === 'string' && TRANSLATION_LANGUAGES.includes(value)) ||
+      (type === 'translationProvider' && typeof value === 'string' && translationProviders().includes(value)) ||
       (type === 'language' && typeof value === 'string' && value.length <= 32 && getSubsyncLanguage(value)) ||
       ((type === 'number' || type === 'integer') &&
         typeof value === 'number' &&

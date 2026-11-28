@@ -904,15 +904,29 @@ class SubsyncarrPlusClient {
         heading.textContent = group === 'general' ? 'Run' : group;
         panel.append(heading);
         for (const [name, title, type, min, max] of options) {
+          const translation = type === 'translationLanguage' || type === 'translationProvider';
           const label = document.createElement('label');
-          const control = document.createElement(type === 'boolean' || type === 'speech' ? 'select' : 'input');
+          const control = document.createElement(
+            type === 'boolean' || type === 'speech' || translation ? 'select' : 'input',
+          );
           control.name = name;
           control.dataset.type = type;
           if (control.tagName === 'SELECT') {
-            control.add(new Option('Configured default', ''));
-            const choices = type === 'boolean' ? ['true', 'false'] : ['sphinx', 'vosk', 'whisper'];
-            for (const choice of choices) {
-              control.add(new Option(choice === 'true' ? 'Yes' : choice === 'false' ? 'No' : choice, choice));
+            if (type === 'translationLanguage') {
+              control.add(new Option('Off', ''));
+              const names = new Intl.DisplayNames(['en'], { type: 'language' });
+              const choices = data.translationLanguages.map((code) => [names.of(code), code]);
+              choices.sort(([a], [b]) => a.localeCompare(b));
+              for (const [name, code] of choices) control.add(new Option(name, code));
+            } else if (type === 'translationProvider') {
+              control.add(new Option('Google (default)', ''));
+              if (data.translationProviders.includes('deepl')) control.add(new Option('DeepL', 'deepl'));
+            } else {
+              control.add(new Option('Configured default', ''));
+              const choices = type === 'boolean' ? ['true', 'false'] : ['sphinx', 'vosk', 'whisper'];
+              for (const choice of choices) {
+                control.add(new Option(choice === 'true' ? 'Yes' : choice === 'false' ? 'No' : choice, choice));
+              }
             }
           } else {
             control.type = type === 'language' ? 'text' : 'number';
@@ -925,7 +939,8 @@ class SubsyncarrPlusClient {
               control.maxLength = 32;
             }
           }
-          control.value = active?.settings[name] ?? '';
+          control.value =
+            name === 'translateProvider' && active?.settings[name] === 'google' ? '' : (active?.settings[name] ?? '');
           control.disabled = !!active && name === 'concurrency';
           label.append(title, control);
           panel.append(label);

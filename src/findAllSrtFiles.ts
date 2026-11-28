@@ -3,7 +3,7 @@ import { basename, extname, join } from 'path';
 import { getEnabledEngines, getSuffixConfig, ScanConfig } from './config';
 import { buildOutputPath, isNonEmptyFile } from './helpers';
 
-function isAlreadySynced(srtPath: string, engines: string[]): boolean {
+function isAlreadySynced(srtPath: string, engines: string[], translateTo?: string): boolean {
   const suffixConfig = getSuffixConfig();
   const isForced = /\.forced\.srt$/i.test(srtPath) || /[-._]forced[-._]/i.test(srtPath);
   const skipForcedAutosubsync = process.env.AUTOSUBSYNC_SKIP_FORCED !== 'false';
@@ -14,6 +14,9 @@ function isAlreadySynced(srtPath: string, engines: string[]): boolean {
     }
     const suffix = suffixConfig[engine as keyof typeof suffixConfig] || engine;
     const outputPath = buildOutputPath(srtPath, suffix);
+    if (engine === 'subsync' && translateTo && !isNonEmptyFile(buildOutputPath(srtPath, `${translateTo}.${suffix}`))) {
+      return false;
+    }
     return isNonEmptyFile(outputPath);
   });
 }
@@ -35,7 +38,11 @@ export interface ScanResult {
   skippedFiles: string[];
 }
 
-export async function findAllSrtFiles(config: ScanConfig, engines = getEnabledEngines()): Promise<ScanResult> {
+export async function findAllSrtFiles(
+  config: ScanConfig,
+  engines = getEnabledEngines(),
+  translateTo?: string,
+): Promise<ScanResult> {
   const languages =
     process.env.SYNC_LANGUAGES?.split(',')
       .map((l) => l.trim())
@@ -75,7 +82,7 @@ export async function findAllSrtFiles(config: ScanConfig, engines = getEnabledEn
         !syncedSuffixes.some((suffix) => entry.name.includes(suffix)) &&
         matchesLanguageFilter(entry.name, languages)
       ) {
-        if (isAlreadySynced(fullPath, engines)) {
+        if (isAlreadySynced(fullPath, engines, translateTo)) {
           skippedCount++;
           skippedFiles.push(fullPath);
         } else {

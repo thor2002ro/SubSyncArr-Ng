@@ -1,4 +1,4 @@
-import { RunSettings, withRunSettings } from './runSettings';
+import { runSetting, RunSettings, withRunSettings } from './runSettings';
 import EventEmitter from 'events';
 import { existsSync, renameSync, unlinkSync } from 'fs';
 import { ScanConfig, getEnabledEngines, getScanConfig, getSuffixConfig } from './config';
@@ -82,7 +82,15 @@ export class ProcessingEngine extends EventEmitter {
     this.log(`[${new Date().toISOString()}] Scanning for subtitle files...`);
     this.log(`[${new Date().toISOString()}] Scan paths: ${JSON.stringify(scanConfig.includePaths)}`);
 
-    const { files: srtFiles, skippedCount, skippedFiles } = await findAllSrtFiles(scanConfig, this.enabledEngines);
+    const {
+      files: srtFiles,
+      skippedCount,
+      skippedFiles,
+    } = await findAllSrtFiles(
+      scanConfig,
+      this.enabledEngines,
+      typeof initial.translateTo === 'string' ? initial.translateTo : undefined,
+    );
     this.emit('run:files_found', srtFiles, skippedCount, skippedFiles);
     this.log(
       `[${new Date().toISOString()}] Found ${srtFiles.length} subtitle files to process (${skippedCount} already synced)`,
@@ -218,7 +226,7 @@ export class ProcessingEngine extends EventEmitter {
       // (handles external tools like Bazarr that rename/replace output file,
       // while detecting if Bazarr updated the subtitle with a better version)
       const processedRecord = this.stateManager?.getProcessedRecord(srtPath, engine);
-      if (processedRecord) {
+      if (processedRecord && !(engine === 'subsync' && runSetting('translateTo'))) {
         const vFingerprint = await getVideoFingerprint();
         const sFingerprint = await getSrtFingerprint();
         const suffixConfig = getSuffixConfig();

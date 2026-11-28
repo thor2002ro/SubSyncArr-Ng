@@ -384,6 +384,14 @@ engines, and file concurrency are set at launch. Blank fields use the configured
 defaults. Existing synchronized outputs are still skipped, and scheduled runs
 continue to use their configured defaults. The Whisper GPU setting applies to the container.
 
+Under **subsync**, choose **Translate to** to save a translated copy of the synced
+subtitle, for example `Episode.en.ro.subsync.srt` for Romanian. Translation is off
+by default and works with existing SubSync outputs too. Google is the default
+provider and requires no API key. Set `DEEPL_AUTH_KEY` in the container environment
+to enable DeepL in the provider selector. The selected provider receives the
+subtitle text. Translation keeps the synced timestamps and saves a separate SRT.
+If translation fails, the synced SRT remains available.
+
 ### Engine timeouts
 
 | Variable                 | Default   | Description                                                                                                        |

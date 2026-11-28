@@ -1,4 +1,4 @@
-import { parseRunSettings, RUN_FIELDS } from './runSettings';
+import { parseRunSettings, RUN_FIELDS, TRANSLATION_LANGUAGES, translationProviders } from './runSettings';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
@@ -222,6 +222,8 @@ export class SubsyncarrPlusServer {
     this.app.get('/api/run/settings', (_req, res) => {
       res.json({
         fields: RUN_FIELDS,
+        translationLanguages: TRANSLATION_LANGUAGES,
+        translationProviders: translationProviders(),
         engines: DEFAULT_ENGINES,
         defaultEngines: getEnabledEngines(),
         active: this.coordinator.getActiveSettings(),

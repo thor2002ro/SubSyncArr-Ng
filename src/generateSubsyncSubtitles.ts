@@ -91,15 +91,47 @@ export async function generateSubsyncSubtitles(
   onLog?: (chunk: string) => void,
 ): Promise<ProcessingResult> {
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().subsync);
-  if (isNonEmptyFile(outputPath)) {
-    return { success: true, message: `Skipping ${outputPath} - already processed`, skipped: true };
-  }
-
+  const target = runSetting('translateTo');
+  const provider = String(runSetting('translateProvider') ?? 'google');
+  const python = process.env.SUBSYNC_PYTHON || '/opt/subsync/bin/python';
+  const bridge = join(__dirname, 'subsyncBridge.py');
   const deadline = Date.now() + getTimeoutMs();
   const remainingTimeout = () => Math.max(1, deadline - Date.now());
   let tempDir: string | undefined;
   let releaseStartup: (() => void) | undefined;
+  const translate = async () => {
+    if (!target) return '';
+    const translatedPath = buildOutputPath(srtPath, `${target}.${getSuffixConfig().subsync}`);
+    if (isNonEmptyFile(translatedPath)) return '';
+    try {
+      tempDir ??= await mkdtemp(join(dirname(outputPath), '.subsync-'));
+      const staged = join(tempDir, 'translated.srt');
+      await execPromise(python, remainingTimeout(), undefined, [
+        bridge,
+        '--translate-srt',
+        outputPath,
+        staged,
+        String(target),
+        provider,
+      ]);
+      if (!isNonEmptyFile(staged)) throw new Error('Translator returned no subtitle');
+      await link(staged, translatedPath);
+      const message = `Translated subtitle saved: ${translatedPath}`;
+      onLog?.(message);
+      return `. ${message}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && isNonEmptyFile(translatedPath)) return '';
+      const detail = (error as { stderr?: string }).stderr?.trim();
+      const message = `Translation to ${target} via ${provider} failed${detail ? `: ${detail}` : ''}`;
+      onLog?.(message);
+      return `. ${message}`;
+    }
+  };
   try {
+    if (isNonEmptyFile(outputPath)) {
+      const translation = await translate();
+      return { success: true, message: `Skipping ${outputPath} - already processed${translation}`, skipped: true };
+    }
     // Read the original name: encoding normalization can replace it with input.srt.
     const languageTag = basename(srtPath).match(/\.([a-z]{2,3})(?:\.(?:forced|sdh|cc|hi))*\.srt$/i)?.[1];
     const configuredSubLang = String(runSetting('subtitleLanguage') ?? process.env.SUBSYNC_SUB_LANG ?? '');
@@ -166,10 +198,10 @@ export async function generateSubsyncSubtitles(
       // exclusively. File concurrency remains controlled by the worker pool.
       console.log(`${new Date().toLocaleString()} Processing: subsync ${JSON.stringify(args)}`);
       const { stdout, stderr } = await execPromise(
-        process.env.SUBSYNC_PYTHON || '/opt/subsync/bin/python',
+        python,
         remainingTimeout(),
         onLog,
-        [join(__dirname, 'subsyncBridge.py'), '--notify-ready', lockPath, ...args],
+        [bridge, '--notify-ready', lockPath, ...args],
         releaseStartup,
       );
       if (!isNonEmptyFile(tempOutput)) {
@@ -179,13 +211,14 @@ export async function generateSubsyncSubtitles(
         await link(tempOutput, outputPath);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST' && isNonEmptyFile(outputPath)) {
-          return { success: true, message: `Skipping ${outputPath} - already processed`, skipped: true };
+          const translation = await translate();
+          return { success: true, message: `Skipping ${outputPath} - already processed${translation}`, skipped: true };
         }
         throw error;
       }
       return {
         success: true,
-        message: `Successfully processed: ${outputPath}`,
+        message: `Successfully processed: ${outputPath}${await translate()}`,
         stdout: stdout || undefined,
         stderr: stderr || undefined,
       };
