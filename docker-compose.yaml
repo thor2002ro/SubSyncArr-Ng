@@ -14,6 +14,9 @@ services:
       - ${DATA}/Multimedia/Film:/movies
       - ${DATA}/Multimedia/Serie Tv:/tv
       - ${DOCKER_APPDATA}/subsyncarr:/app/data # Persist database across restarts
+    # For Vulkan Whisper, expose the host render node and enable the environment flag below.
+    # devices:
+    #   - /dev/dri/renderD128:/dev/dri/renderD128
     restart: unless-stopped
     deploy:
       resources:
@@ -31,7 +34,9 @@ services:
       - EXCLUDE_PATHS=/movies/temp,/tv/downloads # Exclude certain sub-directories from the scan
       - MAX_CONCURRENT_SYNC_TASKS=1 # Defaults to 1 if not set. Higher number will consume more CPU but sync your library faster
       - INCLUDE_ENGINES=ffsubsync,autosubsync,alass,subsync
-      # SubSync settings (Docker bundles the sphinx speech backend):
+      # SubSync settings (all three speech backends are bundled):
+      # - SUBSYNC_SPEECH_ENGINE=whisper # sphinx (default), vosk, or whisper
+      # - SUBSYNC_WHISPER_GPU=1         # Enable Vulkan when using Whisper
       # - SUBSYNC_SUB_LANG=ron          # Override subtitle language; otherwise inferred
       # - SUBSYNC_REF_LANG=eng          # Set when audio language metadata is missing/wrong
       # - SUBSYNC_REF_STREAM=2          # 1-based absolute stream number, including video

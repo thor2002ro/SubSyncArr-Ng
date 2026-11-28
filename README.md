@@ -74,9 +74,9 @@ No single subtitle synchronization algorithm works perfectly for every scenario 
 - **Languages**: Subtitle language comes from the filename (`movie.en.srt`, `movie.ron.forced.srt`) or `SUBSYNC_SUB_LANG`. Reference language comes from the selected audio stream's metadata or `SUBSYNC_REF_LANG`. Set the latter when audio metadata is missing or wrong. These settings accept upstream's two- or three-letter language codes, for example `en` / `eng`.
 - **Language compatibility**: Common ISO aliases are normalized to upstream's model keys (`ron` → `rum`, `deu` → `ger`, `fra` → `fre`). Explicit unsupported language overrides fail clearly. The fork's language table and available assets limit support; selecting a speech backend does not add missing language entries.
 - **Audio selection**: Uses the first audio stream. `SUBSYNC_REF_STREAM` selects an explicit **1-based absolute container stream number**, counting video and other streams too. Without `SUBSYNC_REF_LANG`, ffprobe reads that stream's language and normalizes it to the upstream model key. Missing or unsupported metadata fails with instructions to set `SUBSYNC_REF_LANG`. This override sets the language of the selected stream; it does not choose a different audio track.
-- **Models and dictionaries**: Downloaded automatically on first use. The Docker build copies the local configuration template from `assets/subsync/config.py.template`, based on the pinned SubSync source with its asset URL changed to the original project's catalog because the fork's URL returns 404. Its license is included in `assets/subsync/LICENSE.txt`. Internet access is needed for uncached assets; missing languages/models/dictionaries fail with engine logs. Docker persists this cache at `/app/data/subsync`, covered by the existing `/app/data` volume. Allow time for downloads within `SYNC_ENGINE_TIMEOUT_MS`.
+- **PocketSphinx models and dictionaries**: Downloaded automatically on first use. The Docker build copies the local configuration template from `assets/subsync/config.py.template`, based on the pinned SubSync source with its asset URL changed to the original project's catalog because the fork's URL returns 404. Its license is included in `assets/subsync/LICENSE.txt`. Internet access is needed for uncached assets; missing languages/models/dictionaries fail with engine logs. Docker persists this cache at `/app/data/subsync`, covered by the existing `/app/data` volume. Allow time for downloads within `SYNC_ENGINE_TIMEOUT_MS`.
 - **Concurrency and timeout**: `MAX_CONCURRENT_SYNC_TASKS` controls concurrent subtitle files for SubSync too; `SUBSYNC_JOBS=1` separately limits each process's internal decoder workers. The app waits for each starting process to confirm its assets are ready before launching another SubSync process. If a model or dictionary is missing, further launches wait for its download to finish; alignment then runs concurrently under a shared cache read lock. Installation uses an exclusive lock, waiting for active readers to finish. Cached assets are reused without checking for updates on each invocation. The engine timeout includes startup queueing, metadata probing and lock waiting. A timeout releases the lock automatically.
-- **Speech backend**: The Docker image bundles PocketSphinx (`sphinx`). `SUBSYNC_SPEECH_ENGINE=vosk` or `whisper` requires a separately built SubSync CLI with the corresponding native backend. Setting the variable alone does not install it.
+- **Speech backend**: The Docker image bundles PocketSphinx (`sphinx`), Vosk, and Whisper. PocketSphinx remains the default. Vosk and Whisper use local models. [Speech model and GPU setup](#vosk-and-whisper-models).
 
 Example for Romanian subtitles with English audio:
 
@@ -298,7 +298,8 @@ when that copy has been consumed by replacement or an external tool.
 
 | Variable                | Default                              | Description                                                                                                                                                                                                           |
 | :---------------------- | :----------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SUBSYNC_SPEECH_ENGINE` | `sphinx`                             | `sphinx`, `vosk`, or `whisper`. The image builds the PocketSphinx backend; `vosk`/`whisper` require a separately built CLI with the matching native backend.                                                          |
+| `SUBSYNC_SPEECH_ENGINE` | `sphinx`                             | `sphinx`, `vosk`, or `whisper`. All three are bundled. Vosk and Whisper need local models.                                                          |
+| `SUBSYNC_WHISPER_GPU`  | `0`                                 | Set to `1` to let Whisper use Vulkan. The container needs access to a compatible GPU render node. |
 | `SUBSYNC_SUB_LANG`      | _(automatic)_                        | Subtitle language override. Otherwise inferred from the original filename, with upstream detection used when no tag is available. Accepts supported two-/three-letter aliases, e.g. `en`, `eng`, `ron`.               |
 | `SUBSYNC_REF_LANG`      | _(audio metadata)_                   | Audio language override. Set it when metadata is missing or unsupported. It describes the selected stream's language; use `SUBSYNC_REF_STREAM` to select a different stream.                                          |
 | `SUBSYNC_REF_STREAM`    | _(first audio stream)_               | Positive **1-based absolute container stream number**, including video and other streams. For example, a video stream followed by an audio stream makes that audio stream number `2`.                                 |
@@ -307,13 +308,12 @@ when that copy has been consumed by replacement or an external tool.
 | `SUBSYNC_FFPROBE_PATH`  | `/usr/bin/ffprobe`                   | Direct metadata-probe executable. Its invocation bypasses the image's PATH wrapper so timeout handling reaches the probe process.                                                                                     |
 | `SUBSYNC_LOCK_PATH`     | `~/.config/subsync/.subsyncarr.lock` | Shared read lock during alignment; exclusive lock for missing-asset installation. All instances sharing the cache must use the same lock file. The image links `~/.config/subsync` to persistent `/app/data/subsync`. |
 
-Language models and translation dictionaries are downloaded on first use and
+PocketSphinx models and translation dictionaries are downloaded on first use and
 reused from `/app/data/subsync`. Runs with every required asset cached skip update checks;
 fetching a missing asset can also update other assets required by that job. Keep that directory on persistent storage using
 the `/app/data` volume. SubSync normalizes common aliases such as `ron` → `rum`
 and `deu` → `ger`; available languages and dictionaries depend on its upstream
-assets. Changing `SUBSYNC_SPEECH_ENGINE` alone installs neither a backend nor
-additional language support.
+assets.
 
 To override languages while retaining all four default engines:
 
@@ -325,6 +325,39 @@ environment:
   - SUBSYNC_JOBS=1
 ```
 
+### Vosk and Whisper models
+
+If SubSync is enabled and `SUBSYNC_SPEECH_ENGINE` selects Whisper or Vosk, the
+container downloads the needed default model at startup and caches it on the
+data volume. Whisper uses a shared multilingual Tiny model. Vosk automatically
+downloads its small English model when `SUBSYNC_REF_LANG` is English or unset.
+When a dashboard run selects a different backend, SubSync prepares its model on
+first use. Existing descriptors take precedence. If a download fails at startup,
+the WebUI still starts and a run can retry the download.
+
+For a custom model or a non-English Vosk model, place the files and JSON descriptors
+in the persistent `/app/data/subsync/assets/speech`
+directory. Name each descriptor for the **reference audio language**, using SubSync's
+three-letter code. For English, use one of these files:
+
+- `eng.vosk.speech` with `{"vosk":{"model":"./vosk-model-small-en-us-0.15"}}`.
+  Extract the Vosk model into the named directory beside the descriptor.
+- `eng.whisper.speech` with `{"whisper":{"model":"./ggml-base.bin"}}`.
+  Place the whisper.cpp model file beside the descriptor. A multilingual model
+  can be shared by descriptors for several languages. On x86-64, the bundled
+  Whisper build uses AVX2, BMI2, FMA, and F16C.
+
+Choose the speech backend in the dashboard's run settings or set
+`SUBSYNC_SPEECH_ENGINE=vosk` or `SUBSYNC_SPEECH_ENGINE=whisper` for scheduled runs.
+For a non-English Vosk run, a missing descriptor reports the expected filename.
+
+For hardware acceleration, set `SUBSYNC_WHISPER_GPU=1` and pass the host's Vulkan-capable
+render node (for example, `--device=/dev/dri/renderD128` in Docker or a **Device**
+mapping in Unraid). Use the actual render node for the GPU you want. The image ships
+Mesa Vulkan drivers for supported AMD and Intel GPUs. Check the Whisper log for the
+selected device. Whisper can fall back to CPU when a compatible GPU is unavailable.
+PocketSphinx and Vosk use CPU in this image.
+
 ### Temporary run settings
 
 Use **Configure full run** or **Scan specific path** to choose engines, file concurrency,
@@ -332,8 +365,7 @@ engine timeouts, and per-engine tuning. During a run, **Edit run settings**
 applies tuning changes to files still in the queue. Scan folders, enabled
 engines, and file concurrency are set at launch. Blank fields use the configured
 defaults. Existing synchronized outputs are still skipped, and scheduled runs
-continue to use their configured defaults. Vosk and Whisper require a SubSync
-build with the corresponding backend.
+continue to use their configured defaults. The Whisper GPU setting applies to the container.
 
 ### Engine timeouts
 

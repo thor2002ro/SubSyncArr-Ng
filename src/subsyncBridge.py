@@ -1,18 +1,113 @@
 """Run SubSync concurrently while protecting its shared model cache."""
 import fcntl
+import hashlib
+import json
 import os
 import sys
 import threading
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+
+WHISPER_MODEL = (
+    'ggml-tiny-q5_1.bin',
+    'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny-q5_1.bin',
+    '818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7',
+)
+VOSK_MODEL = (
+    'vosk-model-small-en-us-0.15',
+    'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip',
+    '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498',
+)
+
+
+def pending_models(engine, languages):
+    from subsync import config
+
+    speech_dir = Path(config.assetdir) / 'speech'
+    for lang in sorted(languages, key=lambda code: code or ''):
+        descriptor = speech_dir / f'{lang}.{engine}.speech' if lang else None
+        if descriptor is not None and descriptor.exists():
+            continue
+        if engine == 'whisper':
+            spec = WHISPER_MODEL
+        elif engine == 'vosk' and lang == 'eng':
+            spec = VOSK_MODEL
+        else:
+            continue
+        target = speech_dir / spec[0]
+        if descriptor is not None or not target.is_file():
+            yield engine, target, descriptor, spec[1], spec[2]
+
+
+def install_model(engine, target, descriptor, url, checksum):
+    if descriptor is not None and descriptor.exists():
+        return
+
+    import requests
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.model-', dir=target.parent) as scratch:
+        scratch = Path(scratch)
+        available = (target / 'am' / 'final.mdl').is_file() if engine == 'vosk' else target.is_file()
+        if not available:
+            print(f'Downloading SubSync {engine} model {target.name}', file=sys.stderr, flush=True)
+            archive = scratch / 'download'
+            digest = hashlib.sha256()
+            with requests.get(url, stream=True, timeout=(10, 30)) as response:
+                response.raise_for_status()
+                with archive.open('wb') as output:
+                    for chunk in response.iter_content(1024 * 1024):
+                        output.write(chunk)
+                        digest.update(chunk)
+            if digest.hexdigest() != checksum:
+                raise RuntimeError(f'Checksum mismatch for {target.name}')
+            if engine == 'vosk':
+                with ZipFile(archive) as package:
+                    package.extractall(scratch)
+                archive = scratch / target.name
+            archive.rename(target)
+        if descriptor is not None:
+            metadata = scratch / 'descriptor.json'
+            metadata.write_text(json.dumps({engine: {'model': f'./{target.name}'}}), encoding='utf8')
+            metadata.rename(descriptor)
+
+
+def prepare_startup_models(lock_path):
+    from subsync.data import languages
+
+    engine = os.environ.get('SUBSYNC_SPEECH_ENGINE')
+    enabled = {name.strip() for name in os.environ.get('INCLUDE_ENGINES', '').split(',')} - {''}
+    if engine not in ('vosk', 'whisper') or (enabled and 'subsync' not in enabled):
+        return 0
+    configured_lang = os.environ.get('SUBSYNC_REF_LANG', '').strip().lower()
+    lang = languages.get(code=configured_lang).code3 if configured_lang else None
+    if engine == 'vosk' and not configured_lang:
+        lang = 'eng'
+    with Path(str(lock_path) + '.install').open('a') as install_lock:
+        fcntl.flock(install_lock, fcntl.LOCK_EX)
+        with lock_path.open('a') as cache_lock:
+            fcntl.flock(cache_lock, fcntl.LOCK_EX)
+            for model in pending_models(engine, {lang}):
+                install_model(*model)
+    return 0
 
 
 def main():
     args = sys.argv[1:]
     notify_ready = args[0] == '--notify-ready'
-    if notify_ready:
+    startup = args[0] == '--prepare-models'
+    if notify_ready or startup:
         args = args[1:]
     lock_path = Path(args[0])
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if startup:
+        try:
+            return prepare_startup_models(lock_path)
+        except Exception as error:
+            print(f'SubSync model preparation: {error}', file=sys.stderr)
+            return 1
     with lock_path.open('a') as cache_lock:
         # Import and initialize upstream only after gaining read access: its
         # asset manager reads the on-disk catalog and model descriptors lazily.
@@ -21,6 +116,7 @@ def main():
         from subsync.assets import assetManager
         from subsync.assets.item import Asset
         from subsync.assets.mgr import AssetManager
+        from subsync.settings import settings
         from subsync.__main__ import subsync
 
         download_assets = cli.AssetsDownloader.run
@@ -63,7 +159,9 @@ def main():
 
         def ensure_assets(self, tasks):
             nonlocal exclusive, cache_generation
-            if not assetManager().getAssetsForTasks(tasks).notInstalled():
+            engine = settings().get('speechEngine')
+            languages = {task.ref.lang for task in tasks if task.ref and task.ref.type == 'audio'}
+            if not list(pending_models(engine, languages)) and not assetManager().getAssetsForTasks(tasks).notInstalled():
                 return True
 
             # Queue installers without holding a read lock. Once the first
@@ -74,7 +172,8 @@ def main():
                 fcntl.flock(install_lock, fcntl.LOCK_EX)
                 fcntl.flock(cache_lock, fcntl.LOCK_SH)
                 AssetManager._instance = None
-                if not assetManager().getAssetsForTasks(tasks).notInstalled():
+                models = list(pending_models(engine, languages))
+                if not models and not assetManager().getAssetsForTasks(tasks).notInstalled():
                     return True
 
                 # Only this installer can request write access. Active readers
@@ -82,7 +181,10 @@ def main():
                 fcntl.flock(cache_lock, fcntl.LOCK_EX)
                 exclusive = True
                 try:
-                    if not download_assets(self, tasks):
+                    for model in models:
+                        install_model(*model)
+                    if (assetManager().getAssetsForTasks(tasks).notInstalled()
+                            and not download_assets(self, tasks)):
                         return False
                     # Upstream's successful return alone does not prove that
                     # every required descriptor was installed and is readable.

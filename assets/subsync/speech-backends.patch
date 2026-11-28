@@ -1,0 +1,55 @@
+--- a/gizmo/media/whisperrec.cpp
++++ b/gizmo/media/whisperrec.cpp
+@@ -2,6 +2,7 @@
+ #include "text/utf8.h"
+ #include "general/exception.h"
+ #include "general/logger.h"
++#include <cstdlib>
+ #include <sstream>
+ 
+ using namespace std;
+@@ -77,6 +78,8 @@
+ 			.module("WhisperSpeechRecognition", "start");
+ 
+ 	whisper_context_params cparams = whisper_context_default_params();
++	const char *gpu = std::getenv("SUBSYNC_WHISPER_GPU");
++	cparams.use_gpu = gpu && string(gpu) == "1";
+ 	m_ctx = whisper_init_from_file_with_params(m_modelPath.c_str(), cparams);
+ 	if (m_ctx == NULL)
+ 		throw EXCEPTION("can't load Whisper model")
+--- a/subsync/assets/mgr.py
++++ b/subsync/assets/mgr.py
+@@ -87,10 +87,13 @@
+         -------
+         subsync.assets.AssetList
+         """
++        from subsync.settings import settings
++
++        use_sphinx = settings().get('speechEngine') not in ('vosk', 'whisper')
+         assets = set()
+         for task in tasks:
+             sub, ref = task.sub, task.ref
+-            if ref and ref.type == 'audio':
++            if use_sphinx and ref and ref.type == 'audio':
+                 assets.add(self.getAsset('speech', [ref.lang]))
+             if sub and sub.lang and ref and ref.lang and sub.lang != ref.lang:
+                 langs = sorted([sub.lang, ref.lang])
+--- a/subsync/synchro/speech.py
++++ b/subsync/synchro/speech.py
+@@ -25,14 +25,14 @@
+         if model is not None:
+             logger.debug('vosk model ready: %s', model)
+             return model
+-        logger.warning('no Vosk model for language %s, falling back to sphinx', lang)
++        raise error.Error('Missing Vosk model descriptor: speech/{}.vosk.speech'.format(lang))
+ 
+     if engine == 'whisper':
+         model = loadWhisperModel(lang)
+         if model is not None:
+             logger.debug('whisper model ready: %s', model)
+             return model
+-        logger.warning('no Whisper model for language %s, falling back to sphinx', lang)
++        raise error.Error('Missing Whisper model descriptor: speech/{}.whisper.speech'.format(lang))
+ 
+     asset = assets.getAsset('speech', [lang])
+     if asset.localVersion():

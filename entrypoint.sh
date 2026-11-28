@@ -10,8 +10,31 @@ if [ "$(id -u node)" != "$PUID" ] || [ "$(id -g node)" != "$PGID" ]; then
   chown -R node:node /home/node
 fi
 
+# gosu initializes groups from /etc/group when switching to node.
+if [ "${SUBSYNC_WHISPER_GPU:-0}" = 1 ]; then
+  for device in /dev/dri/renderD*; do
+    [ -c "$device" ] || continue
+    render_gid=$(stat -c '%g' "$device") || exit 1
+    [ "$render_gid" -ne 0 ] || continue
+    render_group=$(getent group "$render_gid" | cut -d: -f1)
+    if [ -z "$render_group" ]; then
+      render_group="gpu-render-$render_gid"
+      groupadd -g "$render_gid" "$render_group" || exit 1
+    fi
+    usermod -aG "$render_group" node || exit 1
+  done
+fi
+
 # Always fix ownership on /app/data — it's a mounted volume with unpredictable ownership
 mkdir -p /app/data/subsync
 chown -R node:node /app/data
+
+case "${SUBSYNC_SPEECH_ENGINE:-sphinx}" in
+  vosk|whisper)
+    gosu node timeout 180 /opt/subsync/bin/python /app/dist/subsyncBridge.py --prepare-models \
+      "${SUBSYNC_LOCK_PATH:-/home/node/.config/subsync/.subsyncarr.lock}" ||
+      echo "SubSync model preparation failed at startup; a run can retry the download" >&2
+    ;;
+esac
 
 exec gosu node "$@"
