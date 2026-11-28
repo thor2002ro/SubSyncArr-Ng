@@ -457,6 +457,12 @@ class SubsyncarrPlusClient {
       this.stopRun();
     });
 
+    document.getElementById('pickerSort').addEventListener('change', () => {
+      const tree = document.getElementById('folderTree');
+      document.getElementById('pickerSortStatus').textContent = '';
+      for (const branch of [tree, ...tree.querySelectorAll('.tree-children')]) this.sortPickerBranch(branch);
+    });
+
     document.getElementById('closeModal').addEventListener('click', () => {
       this.closePicker();
     });
@@ -619,18 +625,23 @@ class SubsyncarrPlusClient {
 
   async openPicker() {
     this.selectedPaths = [];
+    this.pickerTimestampRequests = new Map();
+    document.getElementById('pickerSortStatus').textContent = '';
     this.renderSelectedPaths();
     const tree = document.getElementById('folderTree');
     tree.innerHTML = '<div class="tree-loading">Loading…</div>';
     this.openModal('customPathModal');
     try {
+      const requests = this.pickerTimestampRequests;
       const data = await this.fetchBrowse(null);
+      if (requests !== this.pickerTimestampRequests) return;
       tree.innerHTML = '';
       if (data.entries.length === 0) {
         tree.innerHTML = '<div class="tree-empty">No paths configured. Set SCAN_PATHS env var.</div>';
         return;
       }
       data.entries.forEach((entry) => tree.appendChild(this.makeTreeRow(entry, 0)));
+      this.sortPickerBranch(tree);
     } catch (err) {
       tree.innerHTML = `<div class="tree-error">Failed to load: ${this.escapeHtml(err.message)}</div>`;
     }
@@ -640,12 +651,60 @@ class SubsyncarrPlusClient {
     this.closeModal('customPathModal');
   }
 
-  async fetchBrowse(path) {
-    const url = path ? `/api/browse?path=${encodeURIComponent(path)}` : '/api/browse';
-    const res = await fetch(url);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
+  fetchBrowse(path, includeTimes = document.getElementById('pickerSort').value === 'newest') {
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    if (includeTimes) params.set('timestamps', '1');
+    const fetchEntries = async () => {
+      const res = await fetch(`/api/browse?${params}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    };
+    if (!includeTimes) return fetchEntries();
+
+    const requests = this.pickerTimestampRequests;
+    if (!requests.has(path)) {
+      requests.set(
+        path,
+        fetchEntries().catch((error) => {
+          requests.delete(path);
+          throw error;
+        }),
+      );
+    }
+    return requests.get(path);
+  }
+
+  async sortPickerBranch(branch) {
+    const sort = document.getElementById('pickerSort');
+    const newest = sort.value === 'newest';
+    const nodes = [...branch.children].filter((node) => node.classList.contains('tree-node'));
+    if (!nodes.length) return;
+    let times;
+    if (newest) {
+      const requests = this.pickerTimestampRequests;
+      try {
+        const { entries } = await this.fetchBrowse(branch.dataset.browsePath || null, true);
+        if (requests !== this.pickerTimestampRequests || !branch.isConnected || sort.value !== 'newest') return;
+        times = new Map(entries.map((entry) => [entry.path, entry.addedAt]));
+      } catch {
+        if (requests === this.pickerTimestampRequests && sort.value === 'newest') {
+          document.getElementById('pickerSortStatus').textContent = 'Could not load timestamps for some folders.';
+        }
+        return;
+      }
+    }
+    nodes.sort((a, b) => {
+      if (times) {
+        const time = (times.get(b.dataset.path) ?? 0) - (times.get(a.dataset.path) ?? 0);
+        if (time) return time;
+      } else if (a.dataset.isFile !== b.dataset.isFile) {
+        return a.dataset.isFile === 'true' ? 1 : -1;
+      }
+      return a.dataset.name.localeCompare(b.dataset.name);
+    });
+    for (const node of nodes) branch.appendChild(node);
   }
 
   makeTreeRow(entry, depth) {
@@ -653,6 +712,9 @@ class SubsyncarrPlusClient {
     wrapper.className = 'tree-node';
 
     const isFile = entry.isDir === false;
+    wrapper.dataset.name = entry.name;
+    wrapper.dataset.isFile = String(isFile);
+    wrapper.dataset.path = entry.path;
 
     const row = document.createElement('div');
     row.className = isFile ? 'tree-row tree-row-file' : 'tree-row';
@@ -702,6 +764,7 @@ class SubsyncarrPlusClient {
 
     const children = document.createElement('div');
     children.className = 'tree-children hidden';
+    children.dataset.browsePath = entry.path;
     let loaded = false;
 
     const toggle = async () => {
@@ -722,6 +785,7 @@ class SubsyncarrPlusClient {
             children.appendChild(empty);
           } else {
             data.entries.forEach((child) => children.appendChild(this.makeTreeRow(child, depth + 1)));
+            this.sortPickerBranch(children);
           }
         } catch (err) {
           loaded = false;

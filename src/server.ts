@@ -13,6 +13,15 @@ import parseExpression from 'cron-parser';
 
 const FILE_PAGE_SIZE = 50;
 
+async function browseEntryTime(path: string): Promise<number | null> {
+  try {
+    const stats = await fs.promises.lstat(path);
+    return Math.max(stats.birthtimeMs, stats.ctimeMs) || stats.mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 export class SubsyncarrPlusServer {
   private app = express();
   private httpServer = createServer(this.app);
@@ -91,15 +100,20 @@ export class SubsyncarrPlusServer {
     // No `path` query → returns the configured roots as virtual top-level entries.
     // Otherwise enumerates immediate subdirectories of `path`, but only if `path`
     // resolves inside one of the configured roots.
-    this.app.get('/api/browse', (req, res) => {
+    this.app.get('/api/browse', async (req, res) => {
       const requestedPath = typeof req.query.path === 'string' ? req.query.path : '';
       console.log(`[${new Date().toISOString()}] GET /api/browse${requestedPath ? ` path=${requestedPath}` : ''}`);
 
       const roots = getScanConfig().includePaths;
+      const includeTimes = req.query.timestamps === '1';
 
       if (!requestedPath) {
         const entries = roots.map((p) => ({ name: p, path: p, isRoot: true }));
-        return res.json({ path: null, entries });
+        if (!includeTimes) return res.json({ path: null, entries });
+        const timedEntries = await Promise.all(
+          entries.map(async (entry) => ({ ...entry, addedAt: await browseEntryTime(entry.path) })),
+        );
+        return res.json({ path: null, entries: timedEntries });
       }
 
       // Normalize the requested path lexically (strip trailing slash, resolve `.`/`..`)
@@ -139,7 +153,18 @@ export class SubsyncarrPlusServer {
             if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
             return a.name.localeCompare(b.name);
           });
-        return res.json({ path: normalizedRequest, entries });
+        if (!includeTimes) return res.json({ path: normalizedRequest, entries });
+        const timedEntries = [];
+        for (let i = 0; i < entries.length; i += 32) {
+          const batch = await Promise.all(
+            entries.slice(i, i + 32).map(async (entry) => ({
+              ...entry,
+              addedAt: await browseEntryTime(join(resolvedPath, entry.name)),
+            })),
+          );
+          timedEntries.push(...batch);
+        }
+        return res.json({ path: normalizedRequest, entries: timedEntries });
       } catch (err: unknown) {
         const code = (err as { code?: string }).code;
         if (code === 'EACCES') return res.status(403).json({ error: 'permission denied' });

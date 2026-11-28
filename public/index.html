@@ -360,6 +360,14 @@
           <h3 id="pickerTitle">Scan specific paths</h3>
           <button id="closeModal" class="btn-close" type="button" aria-label="Close dialog">&times;</button>
         </div>
+        <label class="picker-sort">
+          Sort by
+          <select id="pickerSort">
+            <option value="name">Name</option>
+            <option value="newest">Recently added or changed</option>
+          </select>
+        </label>
+        <p id="pickerSortStatus" class="picker-sort-status" role="status"></p>
         <div class="picker-body">
           <div class="picker-tree" id="folderTree"></div>
           <div class="picker-selected">
