@@ -344,9 +344,8 @@ export class ProcessingEngine extends EventEmitter {
             this.log(`[${new Date().toISOString()}]   Error: ${result.message}`);
             this.appendFileLog(srtPath, `[${engine}] Error: ${result.message}`);
           }
-          // Log stderr if available for debugging
           if (result.stderr) {
-            this.log(`[${new Date().toISOString()}]   Stderr: ${result.stderr.substring(0, 500)}`);
+            this.log(`[${new Date().toISOString()}]   Stderr tail: ${result.stderr.trimEnd().slice(-4000)}`);
           }
         }
 

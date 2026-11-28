@@ -362,6 +362,9 @@ Startup logs show the configured run, engine, and service settings. When Vulkan
 is enabled or a render node is passed through, they also show render-node access
 and the devices Whisper's Vulkan backend can see.
 
+Vulkan Whisper uses one decoder worker per file. File-level concurrency is
+controlled separately by `MAX_CONCURRENT_SYNC_TASKS` or the run settings.
+
 1. Pass the GPU's render node into the container. For Docker, use
    `--device=/dev/dri/renderD128` with the actual host device path. In Unraid,
    add it as a **Device** mapping. The sample Compose file has a commented

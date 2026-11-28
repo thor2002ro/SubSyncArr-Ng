@@ -124,6 +124,10 @@ export async function generateSubsyncSubtitles(
     if (!/^[1-9]\d*$/.test(jobs) || !Number.isSafeInteger(Number(jobs))) {
       throw new Error('SUBSYNC_JOBS must be a positive integer');
     }
+    const gpuWhisper = speechEngine === 'whisper' && process.env.SUBSYNC_WHISPER_GPU === '1';
+    if (gpuWhisper && jobs !== '1') {
+      onLog?.(`Whisper Vulkan limits decoder workers to 1 per file (requested ${jobs}).\n`);
+    }
     const refStream = String(runSetting('refStream') ?? process.env.SUBSYNC_REF_STREAM ?? '');
     if (refStream && !/^[1-9]\d*$/.test(refStream)) {
       throw new Error('SUBSYNC_REF_STREAM must be a positive, 1-based stream number');
@@ -141,7 +145,7 @@ export async function generateSubsyncSubtitles(
         '--engine',
         speechEngine,
         '--jobs',
-        jobs,
+        gpuWhisper ? '1' : jobs,
         'sync',
         '--sub',
         inputPath,
