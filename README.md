@@ -351,12 +351,22 @@ Choose the speech backend in the dashboard's run settings or set
 `SUBSYNC_SPEECH_ENGINE=vosk` or `SUBSYNC_SPEECH_ENGINE=whisper` for scheduled runs.
 For a non-English Vosk run, a missing descriptor reports the expected filename.
 
-For hardware acceleration, set `SUBSYNC_WHISPER_GPU=1` and pass the host's Vulkan-capable
-render node (for example, `--device=/dev/dri/renderD128` in Docker or a **Device**
-mapping in Unraid). Use the actual render node for the GPU you want. The image ships
-Mesa Vulkan drivers for supported AMD and Intel GPUs. Check the Whisper log for the
-selected device. Whisper can fall back to CPU when a compatible GPU is unavailable.
-PocketSphinx and Vosk use CPU in this image.
+### Whisper GPU acceleration
+
+The image includes the Vulkan loader (`libvulkan.so.1`), Mesa Vulkan drivers
+(including AMD RADV and Intel drivers), their ICD files, and Whisper's
+`libggml-vulkan.so` backend. The host supplies the kernel GPU driver and its
+`/dev/dri/renderD*` device. PocketSphinx and Vosk use CPU in this image.
+
+1. Pass the GPU's render node into the container. For Docker, use
+   `--device=/dev/dri/renderD128` with the actual host device path. In Unraid,
+   add it as a **Device** mapping. The sample Compose file has a commented
+   `devices` entry.
+2. Set `SUBSYNC_WHISPER_GPU=1` and recreate the container. Select Whisper in the
+   WebUI or set `SUBSYNC_SPEECH_ENGINE=whisper` for scheduled runs.
+3. Run a sync and check the engine log. A line such as `using Vulkan0 backend`
+   confirms Vulkan was selected. Check the device name in the same log to
+   confirm it is your GPU. If Whisper reports `no GPU found`, it runs on CPU.
 
 ### Temporary run settings
 
