@@ -1,11 +1,21 @@
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { existsSync, statSync, unlinkSync } from 'fs';
 import { homedir } from 'os';
 import { basename, join, resolve } from 'path';
 import { getSuffixConfig } from './config';
-import { buildOutputPath, execPromise, getTimeoutMs, isNonEmptyFile, ProcessingResult } from './helpers';
+import {
+  buildOutputPath,
+  ENGINE_OUTPUT_LIMIT,
+  execPromise,
+  getTimeoutMs,
+  isNonEmptyFile,
+  ProcessingResult,
+} from './helpers';
 import { withUtf8Subtitle } from './subtitleEncoding';
 import { getSubsyncLanguage } from './subsyncLanguages';
 
+const execFileAsync = promisify(execFile);
 const pendingStarts = new Map<string, Promise<void>>();
 
 async function reserveStartup(lockPath: string, deadline: number): Promise<() => void> {
@@ -49,15 +59,15 @@ async function detectReferenceLanguage(
   // The bundled PATH wrapper forks a child; probing the binary directly keeps
   // timeout termination attached to the actual process doing media I/O.
   const executable = process.env.SUBSYNC_FFPROBE_PATH || '/usr/bin/ffprobe';
-  const { stdout } = await execPromise(executable, Math.min(timeoutMs, 30000), undefined, [
-    '-v',
-    'error',
-    '-show_entries',
-    'stream=index,codec_type:stream_tags=language',
-    '-of',
-    'json',
-    videoPath,
-  ]);
+  const { stdout } = await execFileAsync(
+    executable,
+    ['-v', 'error', '-show_entries', 'stream=index,codec_type:stream_tags=language', '-of', 'json', videoPath],
+    { timeout: Math.min(timeoutMs, 30000) },
+  ).catch((error: Error & { code?: string | number; killed?: boolean; signal?: string; stderr?: string }) => {
+    const reason = error.killed && error.signal === 'SIGTERM' ? 'timed out' : `failed (${error.code ?? error.signal})`;
+    const detail = error.stderr?.trim().slice(-ENGINE_OUTPUT_LIMIT);
+    throw new Error(`ffprobe ${reason}: ${videoPath}${detail ? `\n${detail}` : ''}`);
+  });
   const probe = JSON.parse(stdout) as {
     streams?: { index: number; codec_type?: string; tags?: { language?: string } }[];
   };

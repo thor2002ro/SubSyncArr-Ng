@@ -43,6 +43,15 @@ export function getTimeoutMs(): number {
   return 1800000; // 30 minutes default
 }
 
+export const ENGINE_OUTPUT_LIMIT = 16 * 1024;
+
+function appendOutputTail(output: string, chunk: string): string {
+  const combined = output + chunk;
+  return combined.length > ENGINE_OUTPUT_LIMIT
+    ? '[earlier output truncated]\n' + combined.slice(-ENGINE_OUTPUT_LIMIT)
+    : combined;
+}
+
 export function execPromise(
   command: string,
   timeoutMs?: number,
@@ -72,7 +81,7 @@ export function execPromise(
 
     child.stdout!.on('data', (chunk: Buffer) => {
       const text = chunk.toString();
-      stdout += text;
+      stdout = appendOutputTail(stdout, text);
       if (onLog) {
         onLog(text);
       }
@@ -80,7 +89,7 @@ export function execPromise(
 
     child.stderr!.on('data', (chunk: Buffer) => {
       const text = chunk.toString();
-      stderr += text;
+      stderr = appendOutputTail(stderr, text);
       if (onLog) {
         onLog(text);
       }
@@ -91,14 +100,14 @@ export function execPromise(
       reject(err);
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       if (isTimedOut) {
         const error = new Error(`Timed out after ${timeout / 1000}s: ${command}`);
         Object.assign(error, { stdout, stderr });
         reject(error);
       } else if (code !== 0) {
-        const error = new Error(`Command failed: ${command}\n${stderr || stdout}`);
+        const error = new Error(`Command failed (${signal ?? `exit ${code}`}): ${command}\n${stderr || stdout}`);
         (error as Error & { code?: number | null; stdout?: string; stderr?: string }).code = code;
         (error as Error & { code?: number | null; stdout?: string; stderr?: string }).stdout = stdout;
         (error as Error & { code?: number | null; stdout?: string; stderr?: string }).stderr = stderr;

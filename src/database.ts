@@ -1,6 +1,26 @@
 import Database from 'better-sqlite3';
 import * as fs from 'fs';
 import * as path from 'path';
+import { ENGINE_OUTPUT_LIMIT } from './helpers';
+
+// Trim historical transcripts in SQLite before the native binding allocates JS strings.
+const FILE_RESULT_COLUMNS = `
+  id, run_id, file_path, video_path, status, current_engine, created_at, updated_at,
+  CASE WHEN length(engines) > ${ENGINE_OUTPUT_LIMIT} AND json_valid(engines) THEN (
+    SELECT json_group_object(key, json_patch(value, json_object(
+      ${['message', 'stdout', 'stderr']
+        .map(
+          (field) => `
+          '${field}', CASE WHEN length(value ->> '$.${field}') > ${ENGINE_OUTPUT_LIMIT}
+            THEN '[earlier output truncated]' || char(10) || substr(value ->> '$.${field}', -${ENGINE_OUTPUT_LIMIT})
+            ELSE value ->> '$.${field}'
+          END`,
+        )
+        .join(',')}
+    )))
+    FROM json_each(engines)
+  ) ELSE engines END AS engines
+`;
 
 export interface Run {
   id: string;
@@ -316,11 +336,17 @@ export class SubsyncarrPlusDatabase {
       .run(...values, runId, filePath);
   }
 
+  getFileResult(runId: string, filePath: string): FileResult | undefined {
+    return this.db
+      .prepare(`SELECT ${FILE_RESULT_COLUMNS} FROM file_results WHERE run_id = ? AND file_path = ?`)
+      .get(runId, filePath) as FileResult | undefined;
+  }
+
   getFileResults(runId: string): FileResult[] {
     return this.db
       .prepare(
         `
-      SELECT * FROM file_results
+      SELECT ${FILE_RESULT_COLUMNS} FROM file_results
       WHERE run_id = ?
       ORDER BY created_at ASC
     `,
