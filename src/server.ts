@@ -5,9 +5,10 @@ import { createServer } from 'http';
 import { timingSafeEqual } from 'crypto';
 import { ProcessingCoordinator } from './coordinator';
 import { StateManager } from './stateManager';
-import { join, resolve as resolvePath } from 'path';
+import { sourceSubtitleFilter } from './findAllSrtFiles';
+import { basename, join, resolve as resolvePath } from 'path';
 import * as fs from 'fs';
-import { DEFAULT_ENGINES, getEnabledEngines, getScanConfig } from './config';
+import { DEFAULT_ENGINES, getEnabledEngines, getScanConfig, validateOutputSuffixes } from './config';
 import cronstrue from 'cronstrue';
 import parseExpression from 'cron-parser';
 
@@ -145,10 +146,16 @@ export class SubsyncarrPlusServer {
       }
 
       try {
+        const isSource = sourceSubtitleFilter();
         const entries = fs
           .readdirSync(resolvedPath, { withFileTypes: true })
           .filter((d) => !d.name.startsWith('.') && (d.isDirectory() || d.isFile()))
-          .map((d) => ({ name: d.name, path: join(normalizedRequest, d.name), isDir: d.isDirectory() }))
+          .map((d) => ({
+            name: d.name,
+            path: join(normalizedRequest, d.name),
+            isDir: d.isDirectory(),
+            selectable: d.isDirectory() || isSource(d.name),
+          }))
           .sort((a, b) => {
             if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
             return a.name.localeCompare(b.name);
@@ -237,8 +244,8 @@ export class SubsyncarrPlusServer {
       }
       try {
         const settings = parseRunSettings(req.body);
-        if (settings.engines !== undefined || settings.concurrency !== undefined) {
-          return res.status(400).json({ error: 'Enabled engines and concurrency are locked after launch' });
+        if (settings.engines !== undefined || settings.concurrency !== undefined || settings.force !== undefined) {
+          return res.status(400).json({ error: 'Enabled engines, force mode and concurrency are locked after launch' });
         }
         this.coordinator.updateActiveSettings(settings);
         return res.json({ success: true });
@@ -257,25 +264,33 @@ export class SubsyncarrPlusServer {
       try {
         const { paths, settings: requestedSettings } = req.body ?? {};
         settings = parseRunSettings(requestedSettings);
+        validateOutputSuffixes(settings.engines, settings.translateTo);
         if (paths != null) {
           if (!Array.isArray(paths) || !paths.length || paths.some((path) => typeof path !== 'string')) {
-            return res.status(400).json({ error: 'Select at least one scan folder' });
+            return res.status(400).json({ error: 'Select at least one folder or SRT file' });
           }
           const defaults = getScanConfig();
           const roots = defaults.includePaths
             .filter((root) => fs.existsSync(root))
             .map((root) => fs.realpathSync(root));
+          const isSource = sourceSubtitleFilter(settings.engines);
           const includePaths = [...new Set<string>(paths.map((path) => resolvePath(path)))];
-          if (
-            includePaths
-              .map((path) => fs.realpathSync(path))
-              .some(
-                (path) =>
-                  !fs.statSync(path).isDirectory() ||
-                  !roots.some((root) => path === root || path.startsWith(root.endsWith('/') ? root : root + '/')),
-              )
-          ) {
-            return res.status(400).json({ error: 'Scan folders must be within configured roots' });
+          for (const path of includePaths) {
+            const real = fs.realpathSync(path);
+            const withinRoot = roots.some(
+              (root) => real === root || real.startsWith(root.endsWith('/') ? root : root + '/'),
+            );
+            const excluded = defaults.excludePaths.some(
+              (exclude) => path.startsWith(exclude) || real.startsWith(exclude),
+            );
+            if (!withinRoot || excluded)
+              return res
+                .status(400)
+                .json({ error: 'Select a path within the configured scan roots and outside excluded folders' });
+            const info = fs.lstatSync(path);
+            if (!fs.statSync(real).isDirectory() && !(info.isFile() && isSource(basename(path)))) {
+              return res.status(400).json({ error: 'Select a folder or a source SRT file' });
+            }
           }
           config = { includePaths, excludePaths: defaults.excludePaths };
         }

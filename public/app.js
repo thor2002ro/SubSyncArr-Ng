@@ -743,12 +743,11 @@ class SubsyncarrPlusClient {
     content.appendChild(icon);
     content.appendChild(name);
 
-    if (isFile) {
-      // Files are display-only — no expand, no add.
+    if (isFile && !entry.selectable) {
       wrapper.appendChild(row);
       return wrapper;
     }
-    row.appendChild(toggleButton);
+    if (!isFile) row.appendChild(toggleButton);
 
     const addBtn = document.createElement('button');
     addBtn.className = 'tree-add';
@@ -761,6 +760,10 @@ class SubsyncarrPlusClient {
       this.addSelectedPath(entry.path);
     });
     row.appendChild(addBtn);
+    if (isFile) {
+      wrapper.appendChild(row);
+      return wrapper;
+    }
 
     const children = document.createElement('div');
     children.className = 'tree-children hidden';
@@ -922,7 +925,7 @@ class SubsyncarrPlusClient {
               control.add(new Option('Google (default)', ''));
               if (data.translationProviders.includes('deepl')) control.add(new Option('DeepL', 'deepl'));
             } else {
-              control.add(new Option('Configured default', ''));
+              if (name !== 'force') control.add(new Option('Configured default', ''));
               const choices = type === 'boolean' ? ['true', 'false'] : ['sphinx', 'vosk', 'whisper'];
               for (const choice of choices) {
                 control.add(new Option(choice === 'true' ? 'Yes' : choice === 'false' ? 'No' : choice, choice));
@@ -941,7 +944,8 @@ class SubsyncarrPlusClient {
           }
           control.value =
             name === 'translateProvider' && active?.settings[name] === 'google' ? '' : (active?.settings[name] ?? '');
-          control.disabled = !!active && name === 'concurrency';
+          if (name === 'force') control.value = String(active?.settings.force ?? false);
+          control.disabled = !!active && (name === 'concurrency' || name === 'force');
           label.append(title, control);
           panel.append(label);
         }
@@ -1175,7 +1179,11 @@ class SubsyncarrPlusClient {
             result?.skipped && !result.success
               ? `<button type="button" class="engine-reset" data-action="reset" data-path="${this.escapeHtml(file.file_path)}" data-engine="${this.escapeHtml(name)}" aria-label="Reset ${this.escapeHtml(name)} skip for ${this.escapeHtml(this.basename(file.file_path))}">↻</button>`
               : '';
-          return `<span class="engine ${status} ${reset ? 'resettable' : ''}" title="${this.escapeHtml(title)}" aria-label="${this.escapeHtml(title)}">${short[name] || this.escapeHtml(name)} ${symbol}${reset}</span>`;
+          const translation = result?.translation;
+          const badge = translation
+            ? `<span class="engine ${translation.success ? 'ok' : 'fail'}" title="${this.escapeHtml(translation.message)}" aria-label="${this.escapeHtml(translation.message)}">Translate ${translation.success ? '✓' : '×'}</span>`
+            : '';
+          return `<span class="engine ${status} ${reset ? 'resettable' : ''}" title="${this.escapeHtml(title)}" aria-label="${this.escapeHtml(title)}">${short[name] || this.escapeHtml(name)} ${symbol}${reset}</span>${badge}`;
         })
         .join('') +
       '</div>'
@@ -1386,7 +1394,11 @@ class SubsyncarrPlusClient {
           result.skipped && !result.success && filePath
             ? `<button class="btn-reset-skip" type="button" data-action="reset" data-path="${this.escapeHtml(filePath)}" data-engine="${this.escapeHtml(name)}">↻ Reset</button>`
             : '';
-        return `<div class="engine-result ${status}"><div class="engine-result-row"><span>${icon} ${this.escapeHtml(name)}</span><span class="duration">${SubsyncarrDashboard.formatDuration(result.duration)}</span>${reset}</div>${result.message ? `<div class="engine-error-message">${this.escapeHtml(result.message)}</div>` : ''}</div>`;
+        const translation = result.translation;
+        const detail = translation
+          ? `<div class="engine-result ${translation.success ? 'success' : 'error'}">${translation.success ? '✓' : '×'} Translation · ${this.escapeHtml(translation.message)}</div>`
+          : '';
+        return `<div class="engine-result ${status}"><div class="engine-result-row"><span>${icon} ${this.escapeHtml(name)}</span><span class="duration">${SubsyncarrDashboard.formatDuration(result.duration)}</span>${reset}</div>${result.message ? `<div class="engine-error-message">${this.escapeHtml(result.message)}</div>` : ''}</div>${detail}`;
       })
       .join('');
     return results || (aggregate ? `<p class="muted">${this.escapeHtml(aggregate)}</p>` : '');
@@ -1575,6 +1587,9 @@ class SubsyncarrPlusClient {
     }
 
     const failures = Object.entries(engines).filter(([, result]) => result && result.success === false);
+
+    const translation = engines.subsync?.translation;
+    if (translation?.success === false) failures.push(['Translation', translation]);
 
     if (failures.length === 0) {
       return '';

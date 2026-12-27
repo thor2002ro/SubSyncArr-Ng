@@ -1,9 +1,10 @@
-import { readdir } from 'fs/promises';
+import { standaloneHistory, translationCurrent, translationPath } from './translationHistory';
+import { readdir, stat } from 'fs/promises';
 import { basename, extname, join } from 'path';
-import { getEnabledEngines, getSuffixConfig, ScanConfig } from './config';
+import { getEnabledEngines, getSuffixConfig, ScanConfig, validateOutputSuffixes } from './config';
 import { buildOutputPath, isNonEmptyFile } from './helpers';
 
-function isAlreadySynced(srtPath: string, engines: string[], translateTo?: string): boolean {
+function isAlreadySynced(srtPath: string, engines: string[]): boolean {
   const suffixConfig = getSuffixConfig();
   const isForced = /\.forced\.srt$/i.test(srtPath) || /[-._]forced[-._]/i.test(srtPath);
   const skipForcedAutosubsync = process.env.AUTOSUBSYNC_SKIP_FORCED !== 'false';
@@ -14,9 +15,6 @@ function isAlreadySynced(srtPath: string, engines: string[], translateTo?: strin
     }
     const suffix = suffixConfig[engine as keyof typeof suffixConfig] || engine;
     const outputPath = buildOutputPath(srtPath, suffix);
-    if (engine === 'subsync' && translateTo && !isNonEmptyFile(buildOutputPath(srtPath, `${translateTo}.${suffix}`))) {
-      return false;
-    }
     return isNonEmptyFile(outputPath);
   });
 }
@@ -32,6 +30,19 @@ function matchesLanguageFilter(fileName: string, languages: string[]): boolean {
   return languages.some((lang) => lang.toLowerCase() === langTag);
 }
 
+export function sourceSubtitleFilter(engines = getEnabledEngines()) {
+  const suffixConfig = getSuffixConfig();
+  // Standard output markers remain recognizable after changing engines.
+  // An inactive custom suffix might be a source language tag (e.g. eng).
+  const syncedSuffixes = [
+    ...Object.keys(suffixConfig),
+    ...engines.map((engine) => suffixConfig[engine as keyof typeof suffixConfig] || engine),
+  ].map((suffix) => `.${suffix}.`);
+
+  return (name: string) =>
+    extname(name).toLowerCase() === '.srt' && !syncedSuffixes.some((suffix) => name.includes(suffix));
+}
+
 export interface ScanResult {
   files: string[];
   skippedCount: number;
@@ -42,7 +53,10 @@ export async function findAllSrtFiles(
   config: ScanConfig,
   engines = getEnabledEngines(),
   translateTo?: string,
+  force = false,
+  history = standaloneHistory,
 ): Promise<ScanResult> {
+  validateOutputSuffixes(engines, translateTo);
   const languages =
     process.env.SYNC_LANGUAGES?.split(',')
       .map((l) => l.trim())
@@ -55,13 +69,31 @@ export async function findAllSrtFiles(
     console.log(`${new Date().toLocaleString()} Language filter active: ${languages.join(', ')}`);
   }
 
-  const suffixConfig = getSuffixConfig();
-  // Standard output markers remain recognizable after changing engines.
-  // An inactive custom suffix might be a source language tag (e.g. eng).
-  const syncedSuffixes = [
-    ...Object.keys(suffixConfig),
-    ...engines.map((engine) => suffixConfig[engine as keyof typeof suffixConfig] || engine),
-  ].map((suffix) => `.${suffix}.`);
+  const isSource = sourceSubtitleFilter(engines);
+  const seen = new Set<string>();
+  async function add(path: string) {
+    if (seen.has(path) || !isSource(basename(path))) return;
+    seen.add(path);
+    if (!force && isAlreadySynced(path, engines)) {
+      if (translateTo && engines.includes('subsync')) {
+        const suffix = getSuffixConfig().subsync;
+        if (
+          !(await translationCurrent(
+            buildOutputPath(path, suffix),
+            translationPath(path, suffix, translateTo),
+            history,
+          ))
+        ) {
+          files.push(path);
+          return;
+        }
+      }
+      skippedCount++;
+      skippedFiles.push(path);
+    } else {
+      files.push(path);
+    }
+  }
 
   async function scan(directory: string): Promise<void> {
     // Check if this directory should be excluded
@@ -75,26 +107,18 @@ export async function findAllSrtFiles(
       const fullPath = join(directory, entry.name);
 
       if (entry.isDirectory()) {
-        await scan(fullPath);
-      } else if (
-        entry.isFile() &&
-        extname(entry.name).toLowerCase() === '.srt' &&
-        !syncedSuffixes.some((suffix) => entry.name.includes(suffix)) &&
-        matchesLanguageFilter(entry.name, languages)
-      ) {
-        if (isAlreadySynced(fullPath, engines, translateTo)) {
-          skippedCount++;
-          skippedFiles.push(fullPath);
-        } else {
-          files.push(fullPath);
-        }
+        if (!/^\.subsync-[a-z0-9]{6}$/i.test(entry.name)) await scan(fullPath);
+      } else if (entry.isFile() && matchesLanguageFilter(entry.name, languages)) {
+        await add(fullPath);
       }
     }
   }
 
   // Scan all included paths
   for (const includePath of config.includePaths) {
-    await scan(includePath);
+    if (config.excludePaths.some((exclude) => includePath.startsWith(exclude))) continue;
+    if ((await stat(includePath)).isFile()) await add(includePath);
+    else await scan(includePath);
   }
 
   if (skippedCount > 0) {

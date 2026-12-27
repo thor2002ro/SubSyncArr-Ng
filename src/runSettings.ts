@@ -39,6 +39,7 @@ export function translationProviders(): string[] {
 
 export const RUN_FIELDS = {
   general: [
+    ['force', 'Force run (replace existing outputs)', 'boolean'],
     ['concurrency', 'Concurrent files', 'integer', 1, 32],
     ['timeout', 'Engine timeout (seconds)', 'integer', 1, 86400],
   ],

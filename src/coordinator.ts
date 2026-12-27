@@ -1,7 +1,7 @@
 import { RunSettings } from './runSettings';
 import { ProcessingEngine } from './processingEngine';
 import { StateManager } from './stateManager';
-import { getEnabledEngines, ScanConfig } from './config';
+import { getEnabledEngines, ScanConfig, validateOutputSuffixes } from './config';
 import { Run } from './database';
 import { once } from 'events';
 
@@ -140,6 +140,12 @@ export class ProcessingCoordinator {
 
     const processPromise = this.engine.processRun(config, () => this.runSettings);
 
+    // An all-skipped run can finish before the start event promise settles.
+    const finishedRunId = processPromise.then(() => {
+      if (!this.currentRunId) throw new Error('Process completed without starting a run');
+      return this.currentRunId;
+    });
+
     this.processingPromise = processPromise.finally(() => {
       this.processingPromise = null;
       this.runSettings = {};
@@ -158,17 +164,7 @@ export class ProcessingCoordinator {
 
     try {
       // Wait for run to be created or process to fail/finish
-      const runId = await Promise.race([
-        runStartedPromise,
-        processPromise.then(() => {
-          // Process finished. If run started, we should have the ID.
-          const run = this.stateManager.getCurrentRun();
-          if (!run) {
-            throw new Error('Process completed without starting a run');
-          }
-          return run.id;
-        }),
-      ]);
+      const runId = await Promise.race([runStartedPromise, finishedRunId]);
 
       if (this.stopRequested) {
         console.log(`[${new Date().toISOString()}] Stop was requested during scan. Cancelling run: ${runId}`);
@@ -213,8 +209,9 @@ export class ProcessingCoordinator {
   }
 
   updateActiveSettings(settings: RunSettings): void {
-    const { concurrency, engines } = this.runSettings;
-    this.runSettings = { ...settings, concurrency, engines };
+    const { concurrency, engines, force } = this.runSettings;
+    validateOutputSuffixes(engines, settings.translateTo);
+    this.runSettings = { ...settings, concurrency, engines, force };
   }
 
   isRunning(): boolean {

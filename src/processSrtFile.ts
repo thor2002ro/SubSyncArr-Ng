@@ -1,13 +1,19 @@
 import { basename } from 'path';
 import { getEnabledEngines } from './config';
-import { findMatchingVideoFile } from './findMatchingVideoFile';
+import { findMatchingVideoFile, VideoCache } from './findMatchingVideoFile';
 import { generateAutosubsyncSubtitles } from './generateAutosubsyncSubtitles';
 import { generateFfsubsyncSubtitles } from './generateFfsubsyncSubtitles';
 import { generateAlassSubtitles } from './generateAlassSubtitles';
 import { generateSubsyncSubtitles } from './generateSubsyncSubtitles';
 
-export const processSrtFile = async (srtFile: string) => {
-  const videoFile = findMatchingVideoFile(srtFile);
+export const processSrtFile = async (srtFile: string, videos?: VideoCache) => {
+  let videoFile;
+  try {
+    videoFile = findMatchingVideoFile(srtFile, videos);
+  } catch (error) {
+    console.error(srtFile, error);
+    return;
+  }
   const includeEngines = getEnabledEngines();
 
   if (videoFile) {
@@ -33,6 +39,7 @@ export const processSrtFile = async (srtFile: string) => {
       const startTime = Date.now();
       const subsyncResult = await generateSubsyncSubtitles(srtFile, videoFile);
       const duration = Date.now() - startTime;
+      if (subsyncResult.translation) console.log(subsyncResult.translation.message);
       console.log(`${new Date().toLocaleString()} subsync result: ${subsyncResult.message} (${duration}ms)`);
     }
   } else {

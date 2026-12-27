@@ -10,7 +10,7 @@ export async function generateAlassSubtitles(
   onLog?: (chunk: string) => void,
 ): Promise<ProcessingResult> {
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().alass);
-  return runSyncEngine(srtPath, outputPath, onLog, (inputPath) => {
+  return runSyncEngine(srtPath, outputPath, onLog, (inputPath, staged) => {
     const penalty = runSetting('alassSplitPenalty');
     const noSplit = runSetting('alassNoSplit');
     const configured = parseCliArguments(getAlassExtraArgs());
@@ -23,6 +23,6 @@ export async function generateAlassSubtitles(
     );
     if (penalty !== undefined) args.push('--split-penalty', String(penalty));
     if (noSplit) args.push('--no-split');
-    return { file: 'alass', args: [videoPath, inputPath, outputPath, ...args] };
+    return { file: 'alass', args: [videoPath, inputPath, staged, ...args] };
   });
 }

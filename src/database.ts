@@ -1,3 +1,4 @@
+import type { TranslationRecord } from './translationHistory';
 import Database from 'better-sqlite3';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -180,6 +181,11 @@ export class SubsyncarrPlusDatabase {
 
     // Migration: Create processed_files table for anti-loop video/srt fingerprint tracking
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS translation_history (
+        path TEXT PRIMARY KEY,
+        record TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS processed_files (
         file_path TEXT NOT NULL,
         engine TEXT NOT NULL,
@@ -497,6 +503,18 @@ export class SubsyncarrPlusDatabase {
     });
 
     return { totalSkipped: totalSkipped.count, skippedByEngine };
+  }
+
+  getTranslation(path: string): TranslationRecord | undefined {
+    const row = this.db.prepare('SELECT record FROM translation_history WHERE path = ?').get(path) as
+      { record: string } | undefined;
+    return row && JSON.parse(row.record);
+  }
+
+  saveTranslation(path: string, record: TranslationRecord): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO translation_history (path, record) VALUES (?, ?)')
+      .run(path, JSON.stringify(record));
   }
 
   // Processed files tracking methods

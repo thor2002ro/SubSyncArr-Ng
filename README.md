@@ -106,8 +106,8 @@ installing an unrelated package named `subsync` will not provide this engine.
 2. **Video Association**: The engine pairs each `.srt` file with its video file in the same directory:
    - First by exact name match.
    - Then by progressive tag stripping (removing release group, audio, and resolution tags).
-   - Finally by TV episode pattern matching (`00x20` matches `S00E20`).
-3. **Orphan Cleanup**: If a subtitle has no corresponding video file in its directory and `DELETE_ORPHANED_SRT` is enabled, the orphan subtitle and any obsolete synced variants are deleted automatically.
+   - Finally by TV episode pattern matching (`00x20` matches `S00E20`, including names such as `Show_00x20_HD.mkv`). When both files name the series, the names must agree after normalizing punctuation, spacing and case. A conflicting series name stops processing and preserves the subtitle.
+3. **Orphan Cleanup**: Matching ignores case and prefers the longest matching video name. Multiple matches at the same priority (including episode-number fallback) report an error and preserve the subtitles. If a subtitle has no corresponding video file in its directory and `DELETE_ORPHANED_SRT` is enabled, the orphan subtitle and any obsolete synced variants are deleted automatically.
 4. **Multi-Engine Execution**: Each enabled engine runs in sequence:
    - Real-time stdout and stderr output is streamed live to the Web UI via WebSockets.
    - Each engine produces its own separate `.srt` output.
@@ -275,13 +275,16 @@ Standard engine output suffixes are excluded from discovery even when that
 engine is disabled. Custom suffixes are recognized only for enabled engines, so
 an inactive custom suffix cannot hide original language-tagged subtitles. Before
 disabling an engine with a custom suffix, move or exclude its generated files if
-they should remain outside later scans.
+they should remain outside later scans. Selected engine suffixes and the
+translation suffix must be distinct, ignoring case. Conflicting settings are
+rejected before launch and when editing a run.
 
 All engines require a regular, nonempty output before reporting success or
 skipping an existing result. Empty outputs are retried even when input
 fingerprints match a previous run. Failed/partial outputs are removed, and media
-paths are passed as literal process arguments. Original replacement deliberately
-consumes the generated copy; the fingerprint cache prevents endless reprocessing
+paths are passed as literal process arguments. If the original changes while
+an engine is working, replacement fails and both files are kept. Successful
+replacement consumes the generated copy. The fingerprint cache prevents endless reprocessing
 when that copy has been consumed by replacement or an external tool.
 
 ### ffsubsync, autosubsync, and alass
@@ -379,18 +382,44 @@ controlled separately by `MAX_CONCURRENT_SYNC_TASKS` or the run settings.
 
 Use **Configure full run** or **Scan specific path** to choose engines, file concurrency,
 engine timeouts, and per-engine tuning. During a run, **Edit run settings**
-applies tuning changes to files still in the queue. Scan folders, enabled
-engines, and file concurrency are set at launch. Blank fields use the configured
-defaults. Existing synchronized outputs are still skipped, and scheduled runs
-continue to use their configured defaults. The Whisper GPU setting applies to the container.
+applies tuning changes to files still in the queue. Selected paths, engines,
+force mode, and concurrency are set at launch. Blank fields use the configured
+defaults. Scheduled runs keep their configured defaults.
+
+In **Scan specific path**, click **+** beside folders or individual source SRTs.
+You can mix both. Each subtitle runs once, even when its folder is also selected.
+Explicit file selections bypass the folder language filter. Excluded paths and
+generated subtitles remain excluded.
+
+Set **Force run (replace existing outputs)** to **Yes** to rerun the selected engines
+even if outputs exist, fingerprints match, or repeated failures caused a skip.
+Force runs disable orphan deletion, even when `DELETE_ORPHANED_SRT=true`.
+They also regenerate the selected translation. Each validated result replaces
+its previous output atomically. Failed attempts leave the prior output in place.
+Force defaults to **No** on each new run. Original replacement still follows
+`REPLACE_ORIGINAL_SUBTITLE`. The Whisper GPU setting applies to the container.
 
 Under **subsync**, choose **Translate to** to save a translated copy of the synced
-subtitle, for example `Episode.en.ro.subsync.srt` for Romanian. Translation is off
+subtitle, for example `Episode.en.subsync.ro.srt` for Romanian. The language now
+follows the engine suffix to keep translations distinct from synced files such
+as `Episode.en.ro.subsync.srt`. Older files are not automatically renamed because
+they may belong to another source. Translation is off
 by default and works with existing SubSync outputs too. Google is the default
 provider and requires no API key. Set `DEEPL_AUTH_KEY` in the container environment
 to enable DeepL in the provider selector. The selected provider receives the
 subtitle text. Translation keeps the synced timestamps and saves a separate SRT.
-If translation fails, the synced SRT remains available.
+The dashboard reports sync and translation separately. A failed translation marks
+the file as failed and keeps the synced SRT. Run again with the same target to
+retry translation without repeating synchronization. SQLite keeps a fingerprint
+of the synced subtitle and records pending retries across restarts. A retry
+preserves manual edits to a previous translation. If original replacement was
+pending, it finishes only when the original, sync output and video still match.
+Retrying with replacement disabled cancels that pending replacement.
+
+All four engines stage new output beside the destination, validate SRT cues, then
+publish with a hard link by default. The media filesystem must support hard links. Empty
+outputs can be regenerated. Existing nonempty outputs are preserved unless force mode is enabled. If an engine
+fails, the file is reported as failed even when another engine succeeded.
 
 ### Engine timeouts
 
@@ -482,7 +511,7 @@ The dashboard presents run status and engine details together:
 
 1. **Overview and controls**: Connection status, update age, persistent light/dark
    theme, **Configure full run**, **Scan specific path**, and **Stop run**. The folder
-   picker browses configured scan roots and supports multiple selections.
+   picker supports selecting multiple folders and individual source SRT files.
 2. **Run summary**: Files to process, active/queued files, completed/skipped/failed
    counts, and run duration. Files to process excludes pre-synchronized files;
    skipped includes them. Discovery has its own state, and the latest historical

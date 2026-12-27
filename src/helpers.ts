@@ -27,6 +27,7 @@ export interface ProcessingResult {
   stdout?: string;
   stderr?: string;
   skipped?: boolean;
+  translation?: { success: boolean; message: string; skipped?: boolean };
 }
 
 export function getTimeoutMs(): number {

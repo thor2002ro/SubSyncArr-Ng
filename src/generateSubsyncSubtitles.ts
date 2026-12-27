@@ -1,7 +1,10 @@
+import { standaloneHistory, translationPath, TranslationRecord } from './translationHistory';
+import { computeSrtFingerprint } from './fingerprint';
 import { runSetting } from './runSettings';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { link, mkdtemp, rm } from 'fs/promises';
+import { publishSubtitle } from './subtitleOutput';
+import { mkdtemp, rm } from 'fs/promises';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
 import { getSuffixConfig } from './config';
@@ -89,8 +92,12 @@ export async function generateSubsyncSubtitles(
   srtPath: string,
   videoPath: string,
   onLog?: (chunk: string) => void,
+  history = standaloneHistory,
+  replacement?: TranslationRecord['pending'],
 ): Promise<ProcessingResult> {
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().subsync);
+  if (resolve(outputPath) === resolve(srtPath))
+    return { success: false, message: 'Output path must differ from the source subtitle' };
   const target = runSetting('translateTo');
   const provider = String(runSetting('translateProvider') ?? 'google');
   const python = process.env.SUBSYNC_PYTHON || '/opt/subsync/bin/python';
@@ -99,11 +106,35 @@ export async function generateSubsyncSubtitles(
   const remainingTimeout = () => Math.max(1, deadline - Date.now());
   let tempDir: string | undefined;
   let releaseStartup: (() => void) | undefined;
-  const translate = async () => {
-    if (!target) return '';
-    const translatedPath = buildOutputPath(srtPath, `${target}.${getSuffixConfig().subsync}`);
-    if (isNonEmptyFile(translatedPath)) return '';
+  const translate = async (freshSync = false) => {
+    if (!target) return undefined;
+    const translatedPath = translationPath(srtPath, getSuffixConfig().subsync, String(target));
+    const existing = { success: true, skipped: true, message: `Translation already exists: ${translatedPath}` };
     try {
+      let previous = history.getTranslation(translatedPath);
+      const synced = await computeSrtFingerprint(outputPath);
+      const translated = isNonEmptyFile(translatedPath) ? await computeSrtFingerprint(translatedPath) : null;
+      const force = !!runSetting('force');
+      if (
+        !freshSync &&
+        previous?.pending &&
+        (previous.synced !== synced ||
+          (replacement &&
+            (previous.pending.source !== replacement.source || previous.pending.video !== replacement.video)))
+      ) {
+        throw new Error('Source, video or pending sync output changed. Review before forcing another run.');
+      }
+      if (previous?.pending && replacement === null) {
+        previous = { ...previous, pending: null };
+        history.saveTranslation(translatedPath, previous);
+      }
+      if (!force && translated) {
+        if (!previous || (!previous.retry && previous.synced === synced)) return existing;
+        if (previous.translated !== translated)
+          throw new Error('Translation changed outside this run. Review before forcing a retry.');
+      }
+      const pending = freshSync ? (replacement ?? null) : (previous?.pending ?? null);
+      history.saveTranslation(translatedPath, { synced, translated, retry: true, pending });
       tempDir ??= await mkdtemp(join(dirname(outputPath), '.subsync-'));
       const staged = join(tempDir, 'translated.srt');
       await execPromise(python, remainingTimeout(), undefined, [
@@ -115,22 +146,28 @@ export async function generateSubsyncSubtitles(
         provider,
       ]);
       if (!isNonEmptyFile(staged)) throw new Error('Translator returned no subtitle');
-      await link(staged, translatedPath);
+      const fingerprint = await computeSrtFingerprint(staged);
+      if (synced !== (await computeSrtFingerprint(outputPath)))
+        throw new Error('Synchronized subtitle changed during translation');
+      if (translated && !force && translated !== (await computeSrtFingerprint(translatedPath)))
+        throw new Error('Translation changed during retry');
+      if (!publishSubtitle(staged, translatedPath, force || !!translated))
+        throw new Error('Translation destination changed during processing');
+      history.saveTranslation(translatedPath, { synced, translated: fingerprint, retry: false, pending });
       const message = `Translated subtitle saved: ${translatedPath}`;
       onLog?.(message);
-      return `. ${message}`;
+      return { success: true, message };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && isNonEmptyFile(translatedPath)) return '';
-      const detail = (error as { stderr?: string }).stderr?.trim();
+      const detail = (error as { stderr?: string }).stderr?.trim() || String(error);
       const message = `Translation to ${target} via ${provider} failed${detail ? `: ${detail}` : ''}`;
       onLog?.(message);
-      return `. ${message}`;
+      return { success: false, message };
     }
   };
   try {
-    if (isNonEmptyFile(outputPath)) {
+    if (!runSetting('force') && isNonEmptyFile(outputPath)) {
       const translation = await translate();
-      return { success: true, message: `Skipping ${outputPath} - already processed${translation}`, skipped: true };
+      return { success: true, message: `Skipping ${outputPath} - already processed`, translation, skipped: true };
     }
     // Read the original name: encoding normalization can replace it with input.srt.
     const languageTag = basename(srtPath).match(/\.([a-z]{2,3})(?:\.(?:forced|sdh|cc|hi))*\.srt$/i)?.[1];
@@ -207,18 +244,18 @@ export async function generateSubsyncSubtitles(
       if (!isNonEmptyFile(tempOutput)) {
         throw Object.assign(new Error('SubSync did not produce a non-empty subtitle file'), { stdout, stderr });
       }
-      try {
-        await link(tempOutput, outputPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST' && isNonEmptyFile(outputPath)) {
-          const translation = await translate();
-          return { success: true, message: `Skipping ${outputPath} - already processed${translation}`, skipped: true };
-        }
-        throw error;
+      if (!publishSubtitle(tempOutput, outputPath)) {
+        return {
+          success: true,
+          skipped: true,
+          message: `Skipping ${outputPath} - already processed`,
+          translation: await translate(),
+        };
       }
       return {
         success: true,
-        message: `Successfully processed: ${outputPath}${await translate()}`,
+        message: `Successfully processed: ${outputPath}`,
+        translation: await translate(true),
         stdout: stdout || undefined,
         stderr: stderr || undefined,
       };

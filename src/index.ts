@@ -13,9 +13,10 @@ async function main(): Promise<void> {
       ? parseInt(process.env.MAX_CONCURRENT_SYNC_TASKS)
       : 1;
 
+    const videos = new Map();
     for (let i = 0; i < srtFiles.length; i += maxConcurrentSyncTasks) {
       const chunk = srtFiles.slice(i, i + maxConcurrentSyncTasks);
-      await Promise.all(chunk.map((srtFile) => processSrtFile(srtFile)));
+      await Promise.all(chunk.map((srtFile) => processSrtFile(srtFile, videos)));
     }
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';

@@ -21,7 +21,7 @@ export async function generateAutosubsyncSubtitles(
     };
   }
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().autosubsync);
-  return runSyncEngine(srtPath, outputPath, onLog, (inputPath) => ({
+  return runSyncEngine(srtPath, outputPath, onLog, (inputPath, staged) => ({
     file: 'autosubsync',
     args: [
       '--parallelism',
@@ -29,7 +29,7 @@ export async function generateAutosubsyncSubtitles(
       ...(maxShift !== undefined && maxShift !== '' ? ['--max_shift_secs', String(maxShift)] : []),
       videoPath,
       inputPath,
-      outputPath,
+      staged,
     ],
   }));
 }

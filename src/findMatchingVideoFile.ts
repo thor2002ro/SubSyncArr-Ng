@@ -1,60 +1,69 @@
 import { readdirSync, statSync } from 'fs';
 import { basename, dirname, join, extname } from 'path';
 
-type VideoExtension = '.mkv' | '.mp4' | '.avi' | '.mov' | '.ts' | '.m4v' | '.webm' | '.wmv' | '.flv';
-const VIDEO_EXTENSIONS: VideoExtension[] = ['.mkv', '.mp4', '.avi', '.mov', '.ts', '.m4v', '.webm', '.wmv', '.flv'];
+const videoExtensions = new Set(['.mkv', '.mp4', '.avi', '.mov', '.ts', '.m4v', '.webm', '.wmv', '.flv']);
+type VideoIndex = Map<string, string[]>;
+export type VideoCache = Map<string, VideoIndex>;
 
-export function findMatchingVideoFile(srtPath: string): string | null {
-  const directory = dirname(srtPath);
-  const srtBaseName = basename(srtPath, extname(srtPath));
+const episodePattern = /(?:s(\d{1,2})e(\d{1,3})(?!\d)|(?<![a-z0-9])(\d{1,2})x(\d{1,3})(?![a-z0-9]))/i;
 
-  const files = readdirSync(directory);
-  const videos = new Map<string, string>();
-  for (const file of files) {
+function seriesName(name: string): string {
+  return name
+    .split(episodePattern, 1)[0]
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function episodeKey(name: string): string | undefined {
+  const match = episodePattern.exec(name);
+  if (match) return `episode:${Number(match[1] || match[3])}x${Number(match[2] || match[4])}`;
+}
+
+function indexVideos(directory: string): VideoIndex {
+  const index: VideoIndex = new Map();
+  for (const file of readdirSync(directory)) {
     const ext = extname(file);
-    const lowerExt = ext.toLowerCase() as VideoExtension;
-    if (!VIDEO_EXTENSIONS.includes(lowerExt)) continue;
-    const key = basename(file, ext) + lowerExt;
-    if (!videos.has(key) || ext === lowerExt) videos.set(key, file);
-  }
-
-  const tags = srtBaseName.split('.');
-  while (tags.length) {
-    const base = tags.join('.');
-    for (const ext of VIDEO_EXTENSIONS) {
-      const file = videos.get(base + ext);
-      if (file && statSync(join(directory, file), { throwIfNoEntry: false })?.isFile()) {
-        return join(directory, file);
-      }
+    if (!videoExtensions.has(ext.toLowerCase())) continue;
+    const base = basename(file, ext).toLowerCase();
+    for (const key of [`name:${base}`, episodeKey(base)]) {
+      if (!key) continue;
+      const matches = index.get(key) ?? [];
+      matches.push(join(directory, file));
+      index.set(key, matches);
     }
+  }
+  return index;
+}
+
+export function findMatchingVideoFile(srtPath: string, cache?: VideoCache): string | null {
+  const directory = dirname(srtPath);
+  const index = cache?.get(directory) ?? indexVideos(directory);
+  cache?.set(directory, index);
+  const base = basename(srtPath, extname(srtPath)).toLowerCase();
+  const episode = episodeKey(base);
+  const tags = base.split('.');
+  let matches: string[] | undefined;
+  while (tags.length) {
+    const stem = tags.join('.');
+    if (episode && episodeKey(stem) !== episode) break;
+    matches = index.get(`name:${stem}`);
+    if (matches) break;
     tags.pop();
   }
-
-  // 3. Fallback: Episode number matching (e.g. S00E20 vs 00x20, S01E05 vs 1x05)
-  const episodeRegex = /(?:[sS]([0-9]{1,2})[eE]([0-9]{1,3})|(?:\b|^)([0-9]{1,2})[xX]([0-9]{1,3})\b)/;
-  const match = srtBaseName.match(episodeRegex);
-  if (match) {
-    const season = parseInt(match[1] || match[3], 10);
-    const episode = parseInt(match[2] || match[4], 10);
-
-    for (const file of files) {
-      const ext = extname(file).toLowerCase() as VideoExtension;
-      if (VIDEO_EXTENSIONS.includes(ext)) {
-        const fileMatch = file.match(episodeRegex);
-        if (fileMatch) {
-          const fileSeason = parseInt(fileMatch[1] || fileMatch[3], 10);
-          const fileEpisode = parseInt(fileMatch[2] || fileMatch[4], 10);
-          if (
-            fileSeason === season &&
-            fileEpisode === episode &&
-            statSync(join(directory, file), { throwIfNoEntry: false })?.isFile()
-          ) {
-            return join(directory, file);
-          }
-        }
+  if (!matches && episode) {
+    matches = index.get(episode);
+    const series = seriesName(base);
+    if (matches && series) {
+      const sameSeries = matches.filter((path) => seriesName(basename(path)) === series);
+      if (sameSeries.length) matches = sameSeries;
+      else if (matches.some((path) => seriesName(basename(path)))) {
+        throw new Error(`Episode matches a different series: ${matches.join(', ')}`);
       }
     }
   }
-
-  return null;
+  if (!matches) return null;
+  if (matches.length > 1) throw new Error(`Ambiguous video match: ${matches.join(', ')}`);
+  if (!statSync(matches[0]).isFile()) throw new Error(`Not a video file: ${matches[0]}`);
+  return matches[0];
 }

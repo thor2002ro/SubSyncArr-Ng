@@ -28,6 +28,19 @@ export function getSuffixConfig(): SuffixConfig {
   };
 }
 
+export function validateOutputSuffixes(engines = getEnabledEngines(), target?: unknown): void {
+  const suffixes = getSuffixConfig();
+  const owners = new Map<string, string>();
+  function reserve(suffix: string, owner: string) {
+    const key = suffix.toLowerCase();
+    const previous = owners.get(key);
+    if (previous) throw new Error(`Output conflict: ${previous} and ${owner} both write .${suffix}.srt`);
+    owners.set(key, owner);
+  }
+  for (const engine of engines) reserve(suffixes[engine as keyof SuffixConfig] || engine, engine);
+  if (target && engines.includes('subsync')) reserve(`${suffixes.subsync}.${target}`, 'SubSync translation');
+}
+
 export function getAlassExtraArgs(): string {
   return process.env.ALASS_EXTRA_ARGS || '';
 }

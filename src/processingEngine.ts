@@ -1,9 +1,11 @@
+import { standaloneHistory, translationPath } from './translationHistory';
 import { runSetting, RunSettings, withRunSettings } from './runSettings';
 import EventEmitter from 'events';
 import { existsSync, renameSync, unlinkSync } from 'fs';
 import { ScanConfig, getEnabledEngines, getScanConfig, getSuffixConfig } from './config';
 import { findAllSrtFiles } from './findAllSrtFiles';
-import { findMatchingVideoFile } from './findMatchingVideoFile';
+import { validateSrt } from './subtitleOutput';
+import { findMatchingVideoFile, VideoCache } from './findMatchingVideoFile';
 import { generateFfsubsyncSubtitles } from './generateFfsubsyncSubtitles';
 import { generateAutosubsyncSubtitles } from './generateAutosubsyncSubtitles';
 import { generateAlassSubtitles } from './generateAlassSubtitles';
@@ -90,6 +92,8 @@ export class ProcessingEngine extends EventEmitter {
       scanConfig,
       this.enabledEngines,
       typeof initial.translateTo === 'string' ? initial.translateTo : undefined,
+      initial.force === true,
+      this.stateManager?.getDatabase(),
     );
     this.emit('run:files_found', srtFiles, skippedCount, skippedFiles);
     this.log(
@@ -105,11 +109,13 @@ export class ProcessingEngine extends EventEmitter {
       this.log(`[${new Date().toISOString()}] REPLACE_ORIGINAL_SUBTITLE ignored: exactly one engine must be enabled`);
     }
 
+    const videos: VideoCache = new Map();
+    if (initial.force) this.log('Force run enabled. Existing outputs will be replaced after validation.');
     let nextIndex = 0;
     const worker = async (): Promise<void> => {
       while (nextIndex < srtFiles.length) {
         const file = srtFiles[nextIndex++];
-        await withRunSettings(settings(), () => this.processFile(file));
+        await withRunSettings(settings(), () => this.processFile(file, videos));
       }
     };
 
@@ -119,7 +125,7 @@ export class ProcessingEngine extends EventEmitter {
     this.log(`[${new Date().toISOString()}] All files processed`);
   }
 
-  private async processFile(srtPath: string): Promise<void> {
+  private async processFile(srtPath: string, videos: VideoCache): Promise<void> {
     const fileName = srtPath.split('/').pop() || srtPath;
     const startMsg = `[${new Date().toISOString()}] Processing: ${fileName}`;
     this.log(startMsg);
@@ -134,9 +140,12 @@ export class ProcessingEngine extends EventEmitter {
       return;
     }
 
+    const shouldDeleteOrphan = !runSetting('force') && process.env.DELETE_ORPHANED_SRT === 'true';
     let videoPath: string | null;
     try {
-      videoPath = findMatchingVideoFile(srtPath);
+      videoPath = findMatchingVideoFile(srtPath, videos);
+      // Never delete based on a cached directory listing.
+      if (!videoPath && shouldDeleteOrphan) videoPath = findMatchingVideoFile(srtPath);
     } catch (error) {
       const message = `Cannot check for a matching video for ${srtPath}: ${String(error)}`;
       this.log(message);
@@ -152,7 +161,6 @@ export class ProcessingEngine extends EventEmitter {
       this.log(noVideoMsg);
       this.appendFileLog(srtPath, noVideoMsg);
 
-      const shouldDeleteOrphan = process.env.DELETE_ORPHANED_SRT === 'true';
       if (shouldDeleteOrphan) {
         try {
           if (existsSync(srtPath)) {
@@ -210,8 +218,15 @@ export class ProcessingEngine extends EventEmitter {
 
     // Process with each enabled engine
     let anyEngineSucceeded = false;
-    let anyEnginePreviouslySynced = false;
-    let allEnginesSkipped = true;
+    let failed = false;
+    let translated = false;
+    const history = this.stateManager?.getDatabase() ?? standaloneHistory;
+    const target = runSetting('translateTo');
+    const destination =
+      target && this.enabledEngines.includes('subsync')
+        ? translationPath(srtPath, getSuffixConfig().subsync, String(target))
+        : undefined;
+    let resumeReplacement = false;
     for (const engine of this.enabledEngines) {
       // Check cancellation before each engine
       if (this.cancelledFiles.has(srtPath)) {
@@ -225,8 +240,8 @@ export class ProcessingEngine extends EventEmitter {
       // Check if this engine already processed this exact video & srt combination
       // (handles external tools like Bazarr that rename/replace output file,
       // while detecting if Bazarr updated the subtitle with a better version)
-      const processedRecord = this.stateManager?.getProcessedRecord(srtPath, engine);
-      if (processedRecord && !(engine === 'subsync' && runSetting('translateTo'))) {
+      const processedRecord = !runSetting('force') && this.stateManager?.getProcessedRecord(srtPath, engine);
+      if (processedRecord) {
         const vFingerprint = await getVideoFingerprint();
         const sFingerprint = await getSrtFingerprint();
         const suffixConfig = getSuffixConfig();
@@ -235,13 +250,25 @@ export class ProcessingEngine extends EventEmitter {
         // A present but invalid output needs repair. A missing output can have
         // been consumed by Bazarr, so retain the fingerprint anti-loop rule.
         const invalidOutput = existsSync(outputPath) && !isNonEmptyFile(outputPath);
+        const translation = engine === 'subsync' && destination ? history.getTranslation(destination) : undefined;
+        const needsTranslation =
+          engine === 'subsync' &&
+          destination &&
+          !(
+            this.replaceOriginalSubtitle &&
+            !existsSync(outputPath) &&
+            isNonEmptyFile(destination) &&
+            translation?.synced === sFingerprint &&
+            !translation.retry &&
+            !translation.pending
+          );
 
         if (
+          !needsTranslation &&
           !invalidOutput &&
           vFingerprint === processedRecord.video_fingerprint &&
           (!processedRecord.srt_fingerprint || sFingerprint === processedRecord.srt_fingerprint)
         ) {
-          anyEnginePreviouslySynced = true;
           const skipMsg = `[${new Date().toISOString()}] ⊘ Skipping ${engine} (already processed, video & subtitle unchanged): ${fileName}`;
           this.log(skipMsg);
           this.appendFileLog(srtPath, skipMsg);
@@ -255,12 +282,12 @@ export class ProcessingEngine extends EventEmitter {
               skipped: true,
             },
           });
-          continue; // allEnginesSkipped stays true
+          continue;
         }
       }
 
       // Check if engine should be skipped due to consecutive failures
-      if (this.stateManager?.shouldSkipEngine(srtPath, engine)) {
+      if (!runSetting('force') && this.stateManager?.shouldSkipEngine(srtPath, engine)) {
         const consecMsg = `[${new Date().toISOString()}] ⊘ Skipping ${engine} (3+ consecutive failures): ${fileName}`;
         this.log(consecMsg);
         this.appendFileLog(srtPath, consecMsg);
@@ -274,7 +301,7 @@ export class ProcessingEngine extends EventEmitter {
             skipped: true,
           },
         });
-        continue; // Skip to next engine (allEnginesSkipped remains true)
+        continue;
       }
 
       const engStartMsg = `[${new Date().toISOString()}] Starting ${engine} for: ${fileName}`;
@@ -294,6 +321,7 @@ export class ProcessingEngine extends EventEmitter {
       };
 
       try {
+        if (this.replaceOriginalSubtitle) await getSrtFingerprint();
         switch (engine) {
           case 'ffsubsync':
             result = await generateFfsubsyncSubtitles(srtPath, videoPath, onEngineLog);
@@ -304,14 +332,31 @@ export class ProcessingEngine extends EventEmitter {
           case 'alass':
             result = await generateAlassSubtitles(srtPath, videoPath, onEngineLog);
             break;
-          case 'subsync':
-            result = await generateSubsyncSubtitles(srtPath, videoPath, onEngineLog);
+          case 'subsync': {
+            const replacement =
+              destination && this.replaceOriginalSubtitle
+                ? { source: await getSrtFingerprint(), video: await getVideoFingerprint() }
+                : null;
+            result = await generateSubsyncSubtitles(srtPath, videoPath, onEngineLog, history, replacement);
+            if (destination && result.translation?.success && replacement) {
+              resumeReplacement = !!history.getTranslation(destination)?.pending;
+            }
             break;
+          }
           default:
             continue;
         }
 
         const duration = Date.now() - startTime;
+
+        if (result.translation) {
+          this.log(result.translation.message);
+          if (!result.translation.skipped) {
+            if (result.translation.success) translated = true;
+            else failed = true;
+          }
+        }
+        if (!result.skipped && !result.success) failed = true;
 
         // Record success in processed_files with dual fingerprint (video + srt)
         if (result.success && this.stateManager && !this.replaceOriginalSubtitle) {
@@ -326,9 +371,6 @@ export class ProcessingEngine extends EventEmitter {
 
         // If this engine was skipped (already processed or skipped by rule), log and continue
         if (result.skipped) {
-          if (result.success && result.message?.includes('already processed')) {
-            anyEnginePreviouslySynced = true;
-          }
           const skipResultMsg = `[${new Date().toISOString()}] ⊘ ${engine} skipped (${result.message || 'already processed'}): ${fileName}`;
           this.log(skipResultMsg);
           this.appendFileLog(srtPath, skipResultMsg);
@@ -337,11 +379,8 @@ export class ProcessingEngine extends EventEmitter {
             engine,
             result: { ...result, duration },
           });
-          continue; // allEnginesSkipped stays true
+          continue;
         }
-
-        // An engine actually ran (not skipped), so not all are skipped
-        allEnginesSkipped = false;
 
         const status = result.success ? '✓' : '✗';
         const engDoneMsg = `[${new Date().toISOString()}] ${status} ${engine} completed (${(duration / 1000).toFixed(1)}s): ${fileName}`;
@@ -367,8 +406,7 @@ export class ProcessingEngine extends EventEmitter {
           result: { ...result, duration },
         });
       } catch (error) {
-        // Engine attempted to run (not skipped), so not all are skipped
-        allEnginesSkipped = false;
+        failed = true;
 
         const duration = Date.now() - startTime;
         const engFailMsg = `[${new Date().toISOString()}] ✗ ${engine} failed (${(duration / 1000).toFixed(1)}s): ${fileName}`;
@@ -390,15 +428,33 @@ export class ProcessingEngine extends EventEmitter {
       }
     }
 
-    if (anyEngineSucceeded) {
-      if (this.replaceOriginalSubtitle) {
+    if (failed) {
+      const message = `Processing failed for: ${fileName}. See individual engine and translation results.`;
+      this.log(message);
+      this.appendFileLog(srtPath, message);
+      this.emit('file:failed', { srtPath });
+    } else if (anyEngineSucceeded || translated || resumeReplacement) {
+      if ((anyEngineSucceeded || resumeReplacement) && this.replaceOriginalSubtitle) {
         const engine = this.enabledEngines[0];
         const suffixConfig = getSuffixConfig();
         const suffix = suffixConfig[engine as keyof typeof suffixConfig] || engine;
         const outputPath = buildOutputPath(srtPath, suffix);
 
         try {
+          const record = destination && resumeReplacement ? history.getTranslation(destination) : undefined;
+          if (
+            record?.pending &&
+            (record.pending.video !== (await computeVideoFingerprint(videoPath)) ||
+              record.synced !== (await computeSrtFingerprint(outputPath)))
+          )
+            throw new Error('Source, video or sync output changed. Review before forcing another run.');
+          validateSrt(outputPath);
+          const expectedSource = record?.pending?.source ?? srtFingerprint;
+          if (expectedSource !== (await computeSrtFingerprint(srtPath))) {
+            throw new Error('Original subtitle changed during processing. Kept both files.');
+          }
           renameSync(outputPath, srtPath);
+          if (destination && record) history.saveTranslation(destination, { ...record, pending: null });
           srtFingerprint = null;
           if (this.stateManager) {
             this.stateManager.markProcessed(
@@ -425,16 +481,11 @@ export class ProcessingEngine extends EventEmitter {
       this.log(finishMsg);
       this.appendFileLog(srtPath, finishMsg);
       this.emit('file:completed', { srtPath });
-    } else if (allEnginesSkipped || anyEnginePreviouslySynced) {
+    } else {
       const skipAllMsg = `[${new Date().toISOString()}] ⊘ All engines skipped: ${fileName}`;
       this.log(skipAllMsg);
       this.appendFileLog(srtPath, skipAllMsg);
       this.emit('file:skipped', { srtPath, reason: 'all_engines_skipped' });
-    } else {
-      const failAllMsg = `[${new Date().toISOString()}] ✗ All engines failed for: ${fileName}`;
-      this.log(failAllMsg);
-      this.appendFileLog(srtPath, failAllMsg);
-      this.emit('file:failed', { srtPath });
     }
   }
 
