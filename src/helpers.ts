@@ -1,4 +1,4 @@
-import { runSetting } from './runSettings';
+import { currentSignal, runSetting } from './runSettings';
 import { spawn } from 'child_process';
 import { basename, dirname, join } from 'path';
 import { statSync } from 'fs';
@@ -27,7 +27,14 @@ export interface ProcessingResult {
   stdout?: string;
   stderr?: string;
   skipped?: boolean;
+  unsupported?: boolean;
   translation?: { success: boolean; message: string; skipped?: boolean };
+}
+
+export function remainingTimeout(deadline: number): number {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error('Timed out during subtitle processing');
+  return remaining;
 }
 
 export function getTimeoutMs(): number {
@@ -65,6 +72,8 @@ export function execPromise(
 ): Promise<{ stdout: string; stderr: string }> {
   const timeout = timeoutMs ?? getTimeoutMs();
   return new Promise((resolve, reject) => {
+    const cancellation = currentSignal();
+    cancellation?.throwIfAborted();
     // Argument arrays bypass the shell so media paths remain literal.
     const processGroup = process.platform !== 'win32';
     const child = spawn(command, args || [], {
@@ -91,10 +100,15 @@ export function execPromise(
       }
     };
 
-    const timer = setTimeout(() => {
-      isTimedOut = true;
+    const terminate = () => {
+      if (escalation) return;
       signalEngine('SIGTERM');
       escalation = setTimeout(() => signalEngine('SIGKILL'), 1000);
+    };
+    cancellation?.addEventListener('abort', terminate, { once: true });
+    const timer = setTimeout(() => {
+      isTimedOut = true;
+      terminate();
     }, timeout);
 
     child.stdout!.on('data', (chunk: Buffer) => {
@@ -120,9 +134,11 @@ export function execPromise(
 
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      if (isTimedOut) {
+      cancellation?.removeEventListener('abort', terminate);
+      if (isTimedOut || cancellation?.aborted) {
         clearTimeout(escalation);
         signalEngine('SIGKILL');
+        if (cancellation?.aborted) return reject(cancellation.reason);
         const error = new Error(`Timed out after ${timeout / 1000}s: ${command}`);
         Object.assign(error, { stdout, stderr });
         reject(error);

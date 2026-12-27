@@ -14,7 +14,7 @@ By default, SubSyncArr-Ng preserves original subtitles and creates a separate sy
 - **Safe Engine Execution**: Media paths are passed as literal arguments, legacy subtitle encodings use temporary UTF-8 input, and a regular, nonempty output is required for success. Failed or partial outputs are cleaned up. ffsubsync's structured API result is checked through a Python bridge.
 - ⚡ **Live File Logs**: The Active run panel combines recent engine output across files. Pause view stops scrolling updates while collection continues; resume shows the buffered output.
 - 📄 **Detailed File Log Modal**: Inspect a file's buffered log, reported engine durations, and captured stdout/stderr. Dialogs are bound to their run so output from a later run cannot be mixed into an earlier one.
-- 🗑️ **Orphaned Subtitle Cleanup (`DELETE_ORPHANED_SRT=true`)**: Automatically purges orphaned subtitle files and their previously synced variants if no corresponding video file exists on disk.
+- 🗑️ **Orphaned Subtitle Cleanup (`DELETE_ORPHANED_SRT=true`)**: Moves unmatched subtitles and synced copies into a recoverable hidden folder beside the source.
 - 🎯 **Smart TV Episode Number Matching**: Intelligently resolves episode numbering differences between subtitles and videos (e.g., matching `00x20` to `S00E20`), preventing valid TV subtitles from being misidentified as orphans.
 - 🛠️ **MKV Attachment Streams Fix for `alass`**: Includes an integrated `ffprobe` wrapper that handles MKV files containing embedded attachment streams (such as subtitle fonts or cover art) without crashing Rust's JSON deserializer.
 - ⚡ **Continuous Worker Pool**: Dynamic queue-based concurrency replaces rigid batching—as soon as any worker completes a file, it immediately pulls the next file from the queue, maximizing CPU utilization.
@@ -73,7 +73,7 @@ No single subtitle synchronization algorithm works perfectly for every scenario 
 - **Engine selection**: All four engines are enabled by default (`INCLUDE_ENGINES=ffsubsync,autosubsync,alass,subsync`). Set `INCLUDE_ENGINES=subsync` to use it alone, or specify a subset to choose engines explicitly.
 - **Languages**: Subtitle language comes from the filename (`movie.en.srt`, `movie.ron.forced.srt`) or `SUBSYNC_SUB_LANG`. Reference language comes from the selected audio stream's metadata or `SUBSYNC_REF_LANG`. Set the latter when audio metadata is missing or wrong. These settings accept upstream's two- or three-letter language codes, for example `en` / `eng`.
 - **Language compatibility**: Common ISO aliases are normalized to upstream's model keys (`ron` → `rum`, `deu` → `ger`, `fra` → `fre`). Explicit unsupported language overrides fail clearly. The fork's language table and available assets limit support; selecting a speech backend does not add missing language entries.
-- **Audio selection**: Uses the first audio stream. `SUBSYNC_REF_STREAM` selects an explicit **1-based absolute container stream number**, counting video and other streams too. Without `SUBSYNC_REF_LANG`, ffprobe reads that stream's language and normalizes it to the upstream model key. Missing or unsupported metadata fails with instructions to set `SUBSYNC_REF_LANG`. This override sets the language of the selected stream; it does not choose a different audio track.
+- **Audio selection**: SubSync prefers an audio stream matching the subtitle language when probing metadata and otherwise uses the first audio stream. `SUBSYNC_REF_STREAM` selects an explicit **1-based absolute container stream number**, counting video and other streams too. Without `SUBSYNC_REF_LANG`, ffprobe reads that stream's language and normalizes it to the upstream model key. Missing or unsupported metadata fails with instructions to set `SUBSYNC_REF_LANG`. This override sets the language of the selected stream; it does not choose a different audio track.
 - **PocketSphinx models and dictionaries**: Downloaded automatically on first use. The Docker build copies the local configuration template from `assets/subsync/config.py.template`, based on the pinned SubSync source with its asset URL changed to the original project's catalog because the fork's URL returns 404. Its license is included in `assets/subsync/LICENSE.txt`. Internet access is needed for uncached assets; missing languages/models/dictionaries fail with engine logs. Docker persists this cache at `/app/data/subsync`, covered by the existing `/app/data` volume. Allow time for downloads within `SYNC_ENGINE_TIMEOUT_MS`.
 - **Concurrency and timeout**: `MAX_CONCURRENT_SYNC_TASKS` controls concurrent subtitle files for SubSync too; `SUBSYNC_JOBS=1` separately limits each process's internal decoder workers. The app waits for each starting process to confirm its assets are ready before launching another SubSync process. If a model or dictionary is missing, further launches wait for its download to finish; alignment then runs concurrently under a shared cache read lock. Installation uses an exclusive lock, waiting for active readers to finish. Cached assets are reused without checking for updates on each invocation. The engine timeout includes startup queueing, metadata probing and lock waiting. A timeout releases the lock automatically.
 - **Speech backend**: The Docker image bundles PocketSphinx (`sphinx`), Vosk, and Whisper. PocketSphinx remains the default. Vosk and Whisper use local models. [Speech model and GPU setup](#vosk-and-whisper-models).
@@ -107,7 +107,7 @@ installing an unrelated package named `subsync` will not provide this engine.
    - First by exact name match.
    - Then by progressive tag stripping (removing release group, audio, and resolution tags).
    - Finally by TV episode pattern matching (`00x20` matches `S00E20`, including names such as `Show_00x20_HD.mkv`). When both files name the series, the names must agree after normalizing punctuation, spacing and case. A conflicting series name stops processing and preserves the subtitle.
-3. **Orphan Cleanup**: Matching ignores case and prefers the longest matching video name. Multiple matches at the same priority (including episode-number fallback) report an error and preserve the subtitles. If a subtitle has no corresponding video file in its directory and `DELETE_ORPHANED_SRT` is enabled, the orphan subtitle and any obsolete synced variants are deleted automatically.
+3. **Orphan Cleanup**: Matching ignores case and prefers the longest matching video name. Multiple matches at the same priority (including episode-number fallback) report an error and preserve the subtitles. If a subtitle has no corresponding video file in its directory and `DELETE_ORPHANED_SRT` is enabled, the source and synced copies move to quarantine.
 4. **Multi-Engine Execution**: Each enabled engine runs in sequence:
    - Real-time stdout and stderr output is streamed live to the Web UI via WebSockets.
    - Each engine produces its own separate `.srt` output.
@@ -255,7 +255,7 @@ sets its own user/group IDs and timezone.
 | `MAX_CONCURRENT_SYNC_TASKS` | `1`                                   | Number of subtitle files processed concurrently. Engines execute sequentially within each file.                                                             |
 | `INCLUDE_ENGINES`           | `ffsubsync,autosubsync,alass,subsync` | Selected engines, in execution order. Names are trimmed; an unset or empty list uses all four. Set a subset explicitly when needed.                         |
 | `REPLACE_ORIGINAL_SUBTITLE` | `false`                               | Set `true` to move a successful engine output over the original subtitle. Requires exactly one selected engine; ignored when multiple engines are selected. |
-| `DELETE_ORPHANED_SRT`       | `false`                               | Deletes subtitles without a matching video and their engine-suffixed copies. Set `true` to enable it.                                                    |
+| `DELETE_ORPHANED_SRT`       | `false`                               | Quarantines unmatched subtitles and their engine-suffixed copies. Set `true` to enable it.                                                    |
 
 When upgrading from a three-engine deployment, update an explicit
 `INCLUDE_ENGINES=ffsubsync,autosubsync,alass` value to include `subsync`. A source
@@ -305,7 +305,7 @@ when that copy has been consumed by replacement or an external tool.
 | `SUBSYNC_WHISPER_GPU`  | `0`                                 | Set to `1` to let Whisper use Vulkan. The container needs access to a compatible GPU render node. |
 | `SUBSYNC_SUB_LANG`      | _(automatic)_                        | Subtitle language override. Otherwise inferred from the original filename, with upstream detection used when no tag is available. Accepts supported two-/three-letter aliases, e.g. `en`, `eng`, `ron`.               |
 | `SUBSYNC_REF_LANG`      | _(audio metadata)_                   | Audio language override. Set it when metadata is missing or unsupported. It describes the selected stream's language; use `SUBSYNC_REF_STREAM` to select a different stream.                                          |
-| `SUBSYNC_REF_STREAM`    | _(first audio stream)_               | Positive **1-based absolute container stream number**, including video and other streams. For example, a video stream followed by an audio stream makes that audio stream number `2`.                                 |
+| `SUBSYNC_REF_STREAM`    | _(match or first audio)_               | Positive **1-based absolute container stream number**, including video and other streams. For example, a video stream followed by an audio stream makes that audio stream number `2`.                                 |
 | `SUBSYNC_PYTHON`        | `/opt/subsync/bin/python`            | Interpreter containing the pinned SubSync fork. Runs the bundled bridge, which coordinates concurrent cache readers and missing-asset downloads. Set this to your SubSync venv's Python for a non-Docker install.     |
 | `SUBSYNC_JOBS`          | `1`                                  | Positive integer limiting internal decoder workers per process. File concurrency follows `MAX_CONCURRENT_SYNC_TASKS`.                                                                                                 |
 | `SUBSYNC_FFPROBE_PATH`  | `/usr/bin/ffprobe`                   | Direct metadata-probe executable. Its invocation bypasses the image's PATH wrapper so timeout handling reaches the probe process.                                                                                     |
@@ -393,7 +393,7 @@ generated subtitles remain excluded.
 
 Set **Force run (replace existing outputs)** to **Yes** to rerun the selected engines
 even if outputs exist, fingerprints match, or repeated failures caused a skip.
-Force runs disable orphan deletion, even when `DELETE_ORPHANED_SRT=true`.
+Force runs disable orphan quarantine, even when `DELETE_ORPHANED_SRT=true`.
 They also regenerate the selected translation. Each validated result replaces
 its previous output atomically. Failed attempts leave the prior output in place.
 Force defaults to **No** on each new run. Original replacement still follows
@@ -418,8 +418,29 @@ Retrying with replacement disabled cancels that pending replacement.
 
 All four engines stage new output beside the destination, validate SRT cues, then
 publish with a hard link by default. The media filesystem must support hard links. Empty
-outputs can be regenerated. Existing nonempty outputs are preserved unless force mode is enabled. If an engine
-fails, the file is reported as failed even when another engine succeeded.
+outputs can be regenerated. Existing nonempty outputs are preserved unless force mode is enabled. By default any failed engine marks the file as failed. Fallback mode stops after the first successful sync.
+
+### Preview, fallback and quality checks
+
+- **Preview** lists planned actions using the selected paths and settings. It performs discovery and fingerprint checks without launching engines, writing results, moving subtitles or recording a run. Fallback attempts and translation refreshes depend on runtime results. Starting a run scans again.
+- **Automatic retry sequence** lets you add, duplicate, reorder or remove up to 16 attempts per file. For example, try FFsubsync with defaults, duplicate it and enable GSS, then add ALASS with splitting disabled. Blank fields inherit run settings. Each attempt can override engine options, timeout, audio matching and maximum shift. Force, concurrency and translation target apply to the whole run.
+- A failed sync or rejected output advances to the next attempt. A successful sync or reusable result stops the sequence. Use force to bypass existing results. Translation runs only with SubSync and a translation failure does not restart synchronization. Repeated failures of one engine count once per file toward the automatic pause.
+- Preview the order before starting. The sequence is locked during processing. Expand **Retry sequence** in file history to see settings, outcomes and timings. **Retry failed** and **Resume** reuse the saved sequence.
+- **Try engines in order until one succeeds** is off by default. Choose a first engine and check the alternatives. Remaining engines follow the displayed order. Existing results count unless force is enabled. A translation failure remains visible even when synchronization succeeded. Multiple engines still disable original replacement.
+- **Match audio to subtitle language** enables language matching across all four engines. SubSync uses the selected absolute stream directly. Explicit stream selection takes priority. The other engines receive a temporary single-track Matroska audio file when a matching track is found in a multi-track container. Allow disk space for that stream. With this setting blank, SubSync matches when probing metadata and the other engines keep their defaults.
+- Every new SRT must preserve cue count. The default maximum shift is 120 seconds per timestamp, adjustable in run settings. The check rejects cue duration changes over both one second and 50%, and offset drift over both five seconds and 5% of the subtitle span. These conservative checks can reject legitimate edits or frame-rate conversions. A translated SRT must preserve every start and end timestamp exactly.
+
+### Recovery and monitoring
+
+**Stop** and **Skip** terminate active engine processes and block pending publication. Already published files remain on disk. A file error is reported separately so other workers can continue.
+
+To restore a quarantined subtitle, find the `.subsync-orphan-XXXXXX` directory in the original folder using the run log. Move the desired files back after restoring the video. Quarantine directories are excluded from scans and are never automatically purged.
+
+**Retry failed** starts a run for failed files still on disk, using the saved settings and bypassing the repeated-failure pause. **Choose engines** opens settings for a single file. In history, **Resume** queues only pending and in-progress files from an interrupted run. Saved force settings also apply to retries and resumes. Current scan roots and exclusions still apply. Explicitly stopped runs do not auto-resume.
+
+Enable `RESUME_INTERRUPTED=true` to resume the latest interrupted run at server startup. This defaults to off. Recovery requires the SQLite database and a recorded file queue. A scan interrupted before queue creation must be started again.
+
+The dashboard samples system CPU, RAM, GPU utilization and active worker counts every three seconds. Values reflect the host resources visible to the server. GPU readings require readable DRM `gpu_busy_percent` counters or `nvidia-smi`. The finish estimate uses measured engine durations per file, remaining files and concurrency.
 
 ### Engine timeouts
 
@@ -457,6 +478,11 @@ time for first-use asset downloads and queued invocations.
 | `RETENTION_TRIM_LOGS_DAYS`         | `7`                            | Age threshold for trimming the legacy `runs.logs` database field. Current external run-log files are retained until the keep-runs age limit. |
 | `RETENTION_MAX_LOG_SIZE`           | `10000`                        | Characters retained from old legacy database log text before appending a trim marker. This does not cap external log-file size.              |
 | `RETENTION_CLEANUP_INTERVAL_HOURS` | `24`                           | Interval between cleanup passes. An initial cleanup also runs about five seconds after server startup.                                       |
+
+The periodic cleanup also removes missing-file fingerprints, failure tracking and
+translation history after two missing observations separated by at least
+`RETENTION_KEEP_RUNS_DAYS`. A missing or unreadable parent directory defers
+cleanup to protect records for offline media. Cleanup never removes media.
 
 ### Docker build arguments
 

@@ -20,6 +20,10 @@ async function main() {
   // Start HTTP server
   server.start(port, host);
 
+  if (stateManager.interruptedId && process.env.RESUME_INTERRUPTED === 'true') {
+    await server.retryRun(stateManager.interruptedId, true).catch((error) => console.error('Resume failed', error));
+  }
+
   // Setup cron scheduler for automatic runs
   const cronSchedule = process.env.CRON_SCHEDULE || '0 0 * * *';
 
@@ -42,46 +46,26 @@ async function main() {
   const retentionConfig = getRetentionConfig();
   const cleanupIntervalMs = retentionConfig.cleanupIntervalHours * 60 * 60 * 1000;
 
-  setInterval(() => {
-    console.log(`[${new Date().toISOString()}] Running database cleanup...`);
-
-    const db = stateManager.getDatabase();
-    const logFileManager = stateManager.getLogFileManager();
-
-    // Trim old logs first (database field is now unused but kept for compatibility)
-    const trimmed = db.trimOldLogs(retentionConfig.trimLogsDays, retentionConfig.maxLogSizeBytes);
-    if (trimmed > 0) {
-      console.log(`[${new Date().toISOString()}] Trimmed logs for ${trimmed} runs`);
+  let cleaning = false;
+  async function cleanup() {
+    if (cleaning || coordinator.isRunning()) return;
+    cleaning = true;
+    try {
+      const db = stateManager.getDatabase();
+      const { keepRunsDays, trimLogsDays, maxLogSizeBytes } = retentionConfig;
+      db.trimOldLogs(trimLogsDays, maxLogSizeBytes);
+      stateManager.getLogFileManager().deleteOldLogs(keepRunsDays);
+      if (db.deleteOldRuns(keepRunsDays) > 0) db.vacuum();
+      const removed = await db.pruneMissingMedia(keepRunsDays);
+      console.log(`Removed stale tracking for ${removed} missing paths`);
+    } catch (error) {
+      console.error('Cleanup failed', error);
+    } finally {
+      cleaning = false;
     }
-
-    // Delete old log files
-    const deletedLogFiles = logFileManager.deleteOldLogs(retentionConfig.keepRunsDays);
-    if (deletedLogFiles > 0) {
-      console.log(`[${new Date().toISOString()}] Deleted ${deletedLogFiles} old log files`);
-    }
-
-    // Delete very old runs
-    const deleted = db.deleteOldRuns(retentionConfig.keepRunsDays);
-    if (deleted > 0) {
-      console.log(`[${new Date().toISOString()}] Deleted ${deleted} old runs`);
-      db.vacuum(); // Reclaim space
-      console.log(`[${new Date().toISOString()}] Database vacuumed`);
-    }
-
-    const stats = db.getDatabaseStats();
-    console.log(`[${new Date().toISOString()}] Database size: ${(stats.sizeBytes / 1024 / 1024).toFixed(2)} MB`);
-  }, cleanupIntervalMs);
-
-  // Run cleanup on startup after 5 seconds
-  setTimeout(() => {
-    console.log(`[${new Date().toISOString()}] Running initial database cleanup...`);
-    const db = stateManager.getDatabase();
-    const logFileManager = stateManager.getLogFileManager();
-    db.trimOldLogs(retentionConfig.trimLogsDays, retentionConfig.maxLogSizeBytes);
-    logFileManager.deleteOldLogs(retentionConfig.keepRunsDays);
-    db.deleteOldRuns(retentionConfig.keepRunsDays);
-    db.vacuum();
-  }, 5000);
+  }
+  setInterval(cleanup, cleanupIntervalMs);
+  setTimeout(cleanup, 5000);
 
   // Log memory usage periodically
   setInterval(
@@ -95,9 +79,10 @@ async function main() {
   ); // Every 5 minutes
 
   // Graceful shutdown
-  process.on('SIGTERM', () => {
+  process.once('SIGTERM', async () => {
     console.log(`[${new Date().toISOString()}] SIGTERM received, shutting down gracefully...`);
     server.close();
+    await coordinator.shutdown().catch(console.error);
     stateManager.close();
     process.exit(0);
   });

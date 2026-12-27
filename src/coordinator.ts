@@ -1,4 +1,5 @@
-import { RunSettings } from './runSettings';
+import type { ProcessingResult } from './helpers';
+import { Attempt, enginesForRun, RunSettings } from './runSettings';
 import { ProcessingEngine } from './processingEngine';
 import { StateManager } from './stateManager';
 import { getEnabledEngines, ScanConfig, validateOutputSuffixes } from './config';
@@ -9,7 +10,14 @@ export class ProcessingCoordinator {
   private processingPromise: Promise<void> | null = null;
   private runSettings: RunSettings = {};
   private currentRunId: string | null = null;
-  private stopRequested: boolean = false;
+  private stopRequested = false;
+  private shuttingDown = false;
+
+  async shutdown() {
+    this.shuttingDown = true;
+    this.engine.interrupt();
+    await this.processingPromise;
+  }
 
   constructor(
     public engine: ProcessingEngine,
@@ -33,8 +41,10 @@ export class ProcessingCoordinator {
         files.length,
         this.runSettings.engines ?? getEnabledEngines(),
         skippedCount,
+        this.runSettings,
       );
 
+      if (this.stopRequested) this.engine.stopAllProcessing(files);
       // Record pre-skipped files in database so they are visible when viewing skipped files in UI
       if (skippedFiles.length > 0) {
         this.stateManager.addSkippedFiles(this.currentRunId!, skippedFiles);
@@ -64,20 +74,22 @@ export class ProcessingCoordinator {
         srtPath,
         engine,
         result,
+        attempt,
       }: {
         srtPath: string;
         engine: string;
-        result: {
-          success: boolean;
-          duration: number;
-          message: string;
-          stdout?: string;
-          stderr?: string;
-          skipped?: boolean;
-        };
+        attempt?: Attempt & { number: number };
+        result: ProcessingResult & { duration: number };
       }) => {
         if (this.currentRunId) {
-          this.stateManager.updateFileEngine(this.currentRunId, srtPath, engine, result);
+          this.stateManager.updateFileEngine(
+            this.currentRunId,
+            srtPath,
+            engine,
+            result,
+            attempt,
+            this.runSettings.attempts?.length,
+          );
           this.stateManager.incrementCompletedEngines(this.currentRunId);
         }
       },
@@ -97,17 +109,22 @@ export class ProcessingCoordinator {
       }
     });
 
-    this.engine.on('file:no_video', ({ srtPath, deleted }: { srtPath: string; deleted?: boolean }) => {
-      if (this.currentRunId) {
-        if (deleted) {
-          this.stateManager.updateFileStatus(this.currentRunId, srtPath, 'skipped', null);
-          this.stateManager.incrementRunCounter(this.currentRunId, 'skipped');
-        } else {
-          this.stateManager.updateFileStatus(this.currentRunId, srtPath, 'error', null);
-          this.stateManager.incrementRunCounter(this.currentRunId, 'failed');
+    this.engine.on(
+      'file:no_video',
+      ({ srtPath, quarantined, message }: { srtPath: string; quarantined?: boolean; message?: string }) => {
+        if (this.currentRunId) {
+          this.stateManager.updateFileStatus(
+            this.currentRunId,
+            srtPath,
+            quarantined ? 'skipped' : 'error',
+            null,
+            null,
+            message,
+          );
+          this.stateManager.incrementRunCounter(this.currentRunId, quarantined ? 'skipped' : 'failed');
         }
-      }
-    });
+      },
+    );
 
     this.engine.on('file:failed', ({ srtPath }: { srtPath: string }) => {
       if (this.currentRunId) {
@@ -118,13 +135,14 @@ export class ProcessingCoordinator {
   }
 
   async startRun(config?: ScanConfig, settings: RunSettings = {}): Promise<string> {
+    if (this.shuttingDown) throw new Error('Server shutting down');
     if (this.processingPromise) {
       console.log(`[${new Date().toISOString()}] Cannot start run: Another run is already in progress`);
       throw new Error('A run is already in progress');
     }
 
     console.log(`[${new Date().toISOString()}] Starting new processing run...`);
-    this.runSettings = { ...settings, engines: settings.engines ?? getEnabledEngines() };
+    this.runSettings = { ...settings, engines: enginesForRun(settings) };
     this.engine.reset();
     this.currentRunId = null;
     this.stopRequested = false;
@@ -150,7 +168,7 @@ export class ProcessingCoordinator {
       this.processingPromise = null;
       this.runSettings = {};
       const run = this.stateManager.getCurrentRun();
-      if (run) {
+      if (run && !this.shuttingDown) {
         console.log(
           `[${new Date().toISOString()}] Run completed - Total: ${run.total_files}, Completed: ${run.completed}, Skipped: ${run.skipped}, Failed: ${run.failed}`,
         );
@@ -209,9 +227,10 @@ export class ProcessingCoordinator {
   }
 
   updateActiveSettings(settings: RunSettings): void {
-    const { concurrency, engines, force } = this.runSettings;
+    const { concurrency, engines, force, attempts } = this.runSettings;
     validateOutputSuffixes(engines, settings.translateTo);
-    this.runSettings = { ...settings, concurrency, engines, force };
+    this.runSettings = { ...settings, concurrency, engines, force, ...(attempts ? { attempts, fallback: true } : {}) };
+    if (this.currentRunId) this.stateManager.getDatabase().saveRunSettings(this.currentRunId, this.runSettings);
   }
 
   isRunning(): boolean {

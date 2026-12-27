@@ -11,17 +11,23 @@ export async function generateFfsubsyncSubtitles(
 ): Promise<ProcessingResult> {
   const offset = runSetting('ffMaxOffset');
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().ffsubsync);
-  return runSyncEngine(srtPath, outputPath, onLog, (inputPath, staged) => ({
-    file: process.env.FFSUBSYNC_PYTHON || '/opt/ffsubsync/bin/python',
-    args: [
-      join(__dirname, 'ffsubsyncBridge.py'),
-      videoPath,
-      '-i',
-      inputPath,
-      '-o',
-      staged,
-      ...(offset === undefined ? [] : ['--max-offset-seconds', String(offset)]),
-      ...(runSetting('ffGss') ? ['--gss'] : []),
-    ],
-  }));
+  return runSyncEngine(
+    srtPath,
+    outputPath,
+    onLog,
+    (inputPath, staged, audio) => ({
+      file: process.env.FFSUBSYNC_PYTHON || '/opt/ffsubsync/bin/python',
+      args: [
+        join(__dirname, 'ffsubsyncBridge.py'),
+        audio ?? videoPath,
+        '-i',
+        inputPath,
+        '-o',
+        staged,
+        ...(offset === undefined ? [] : ['--max-offset-seconds', String(offset)]),
+        ...(runSetting('ffGss') ? ['--gss'] : []),
+      ],
+    }),
+    videoPath,
+  );
 }

@@ -18,18 +18,25 @@ export async function generateAutosubsyncSubtitles(
       success: true,
       message: 'Skipped: autosubsync does not support forced subtitles (sparse dialogue)',
       skipped: true,
+      unsupported: true,
     };
   }
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().autosubsync);
-  return runSyncEngine(srtPath, outputPath, onLog, (inputPath, staged) => ({
-    file: 'autosubsync',
-    args: [
-      '--parallelism',
-      String(runSetting('autoJobs') ?? (process.env.AUTOSUBSYNC_PARALLELISM || '1')),
-      ...(maxShift !== undefined && maxShift !== '' ? ['--max_shift_secs', String(maxShift)] : []),
-      videoPath,
-      inputPath,
-      staged,
-    ],
-  }));
+  return runSyncEngine(
+    srtPath,
+    outputPath,
+    onLog,
+    (inputPath, staged, audio) => ({
+      file: 'autosubsync',
+      args: [
+        '--parallelism',
+        String(runSetting('autoJobs') ?? (process.env.AUTOSUBSYNC_PARALLELISM || '1')),
+        ...(maxShift !== undefined && maxShift !== '' ? ['--max_shift_secs', String(maxShift)] : []),
+        audio ?? videoPath,
+        inputPath,
+        staged,
+      ],
+    }),
+    videoPath,
+  );
 }

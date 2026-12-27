@@ -1,3 +1,5 @@
+import type { ProcessingResult } from './helpers';
+import type { Attempt, RunSettings } from './runSettings';
 import EventEmitter from 'events';
 import { SubsyncarrPlusDatabase, Run, FileResult, ProcessedFileRecord } from './database';
 import { randomUUID } from 'crypto';
@@ -7,6 +9,7 @@ import { getEnabledEngines } from './config';
 
 export class StateManager extends EventEmitter {
   private db: SubsyncarrPlusDatabase;
+  interruptedId?: string;
   private currentRunId: string | null = null;
   private logFileManager: LogFileManager;
 
@@ -28,21 +31,28 @@ export class StateManager extends EventEmitter {
 
     incompleteRuns.forEach((run) => {
       console.log(`[${new Date().toISOString()}] Found incomplete run from previous session: ${run.id}`);
+      this.interruptedId ??= run.id;
       this.db.updateRun(run.id, {
-        status: 'cancelled',
+        status: 'interrupted',
         end_time: run.start_time, // Use start time since we don't know when it actually stopped
       });
-      console.log(`[${new Date().toISOString()}] Marked run ${run.id} as cancelled`);
+      console.log(`[${new Date().toISOString()}] Marked run ${run.id} as interrupted`);
     });
   }
 
   // Run management
-  startRun(totalFiles: number, enabledEngines: string[] = getEnabledEngines(), alreadySyncedCount: number = 0): string {
+  startRun(
+    totalFiles: number,
+    enabledEngines: string[] = getEnabledEngines(),
+    alreadySyncedCount: number = 0,
+    settings: RunSettings = {},
+  ): string {
     const runId = randomUUID();
     this.db.createRun(runId, totalFiles);
+    this.db.saveRunSettings(runId, { ...settings, engines: enabledEngines });
 
     // Set the total number of engines that will run (total_files * enabled_engines)
-    const totalEngines = totalFiles * enabledEngines.length;
+    const totalEngines = totalFiles * (settings.attempts?.length ?? enabledEngines.length);
     this.db.updateRun(runId, { total_engines: totalEngines, skipped: alreadySyncedCount });
 
     this.currentRunId = runId;
@@ -118,8 +128,13 @@ export class StateManager extends EventEmitter {
     status: FileResult['status'],
     currentEngine?: string | null,
     videoPath?: string | null,
+    message?: string,
   ): void {
     const updates: Partial<FileResult> = { status };
+    if (message)
+      updates.engines = JSON.stringify({
+        all: { success: status !== 'error', skipped: status === 'skipped', message },
+      });
     if (currentEngine !== undefined) {
       updates.current_engine = currentEngine;
     }
@@ -135,31 +150,44 @@ export class StateManager extends EventEmitter {
     runId: string,
     filePath: string,
     engine: string,
-    result: {
-      success: boolean;
-      duration: number;
-      message: string;
-      stdout?: string;
-      stderr?: string;
-      skipped?: boolean;
-    },
+    result: ProcessingResult & { duration: number },
+    attempt?: Attempt & { number: number },
+    attemptCount?: number,
   ): void {
     const file = this.db.getFileResult(runId, filePath);
 
     if (file) {
       const engines = JSON.parse(file.engines);
-      engines[engine] = result;
+      const prior = engines[engine];
+      if (attempt) {
+        const attempts = prior?.attempts ?? [];
+        attempts.push({
+          ...attempt,
+          success: result.success,
+          skipped: result.skipped,
+          duration: result.duration,
+          message: result.message.slice(-1024),
+          translation: result.translation && {
+            ...result.translation,
+            message: result.translation.message.slice(-1024),
+          },
+        });
+        const summary =
+          result.skipped && !result.translation && prior && (!prior.skipped || prior.translation) ? prior : result;
+        engines[engine] = { ...summary, duration: (prior?.duration ?? 0) + result.duration, attempts };
+      } else engines[engine] = result;
 
       this.db.updateFileResult(runId, filePath, {
         engines: JSON.stringify(engines),
       });
 
-      // Update failure tracking
-      if (result.skipped) {
-        // Skipped engines don't affect failure count
-      } else if (result.success) {
-        this.db.recordEngineSuccess(filePath, engine);
-      } else {
+      // An interrupted sequence must not pause an engine before its retries run.
+      if (!result.skipped && result.success) this.db.recordEngineSuccess(filePath, engine);
+      if (attempt && attempt.number === attemptCount) {
+        for (const [name, outcome] of Object.entries<ProcessingResult>(engines)) {
+          if (!outcome.skipped && !outcome.success) this.db.recordEngineFailure(filePath, name);
+        }
+      } else if (!attempt && !result.skipped && !result.success) {
         this.db.recordEngineFailure(filePath, engine);
       }
 

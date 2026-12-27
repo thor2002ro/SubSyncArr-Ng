@@ -1,8 +1,9 @@
 import { mkdtemp, rm } from 'fs/promises';
+import { preferredAudio, selectAudio } from './audioTrack';
 import { runSetting } from './runSettings';
 import { publishSubtitle } from './subtitleOutput';
 import { resolve, dirname, join } from 'path';
-import { execPromise, isNonEmptyFile, ProcessingResult } from './helpers';
+import { execPromise, getTimeoutMs, remainingTimeout, isNonEmptyFile, ProcessingResult } from './helpers';
 import { withUtf8Subtitle } from './subtitleEncoding';
 
 interface EngineCommand {
@@ -14,12 +15,14 @@ export async function runSyncEngine(
   srtPath: string,
   outputPath: string,
   onLog: ((chunk: string) => void) | undefined,
-  makeCommand: (inputPath: string, staged: string) => EngineCommand,
+  makeCommand: (inputPath: string, staged: string, audio?: string) => EngineCommand,
+  videoPath?: string,
 ): Promise<ProcessingResult> {
   if (!runSetting('force') && isNonEmptyFile(outputPath)) {
     return { success: true, message: `Skipping ${outputPath} - already processed`, skipped: true };
   }
 
+  const deadline = Date.now() + getTimeoutMs();
   let tempDir: string | undefined;
   try {
     if (resolve(outputPath) === resolve(srtPath)) {
@@ -27,14 +30,35 @@ export async function runSyncEngine(
     }
     tempDir = await mkdtemp(join(dirname(outputPath), '.subsync-'));
     const staged = join(tempDir, 'output.srt');
+    let audio: string | undefined;
+    const preferred = runSetting('autoAudio') && preferredAudio(srtPath);
+    if (videoPath && preferred) {
+      const track = await selectAudio(videoPath, preferred, remainingTimeout(deadline));
+      if (track.isolate) {
+        audio = join(tempDir, 'reference.mka');
+        onLog?.(`Selected audio stream ${track.index + 1} (${preferred})`);
+        await execPromise('ffmpeg', remainingTimeout(deadline), onLog, [
+          '-nostdin',
+          '-v',
+          'error',
+          '-i',
+          videoPath,
+          '-map',
+          `0:${track.index}`,
+          '-c:a',
+          'copy',
+          audio,
+        ]);
+      }
+    }
     return await withUtf8Subtitle(srtPath, onLog, async (inputPath) => {
-      const command = makeCommand(inputPath, staged);
+      const command = makeCommand(inputPath, staged, audio);
       console.log(`${new Date().toLocaleString()} Processing: ${command.file} ${JSON.stringify(command.args)}`);
-      const { stdout, stderr } = await execPromise(command.file, undefined, onLog, command.args);
+      const { stdout, stderr } = await execPromise(command.file, remainingTimeout(deadline), onLog, command.args);
       if (!isNonEmptyFile(staged)) {
         throw Object.assign(new Error('Engine did not produce a non-empty subtitle file'), { stdout, stderr });
       }
-      if (!publishSubtitle(staged, outputPath)) {
+      if (!publishSubtitle(staged, outputPath, inputPath, deadline)) {
         return { success: true, skipped: true, message: `Skipping ${outputPath} - already processed` };
       }
       return {

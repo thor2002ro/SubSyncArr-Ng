@@ -1,3 +1,4 @@
+import type { RunSettings } from './runSettings';
 import type { TranslationRecord } from './translationHistory';
 import Database from 'better-sqlite3';
 import * as fs from 'fs';
@@ -24,7 +25,7 @@ const FILE_RESULT_COLUMNS = `
 `;
 
 const RUN_COLUMNS = `id, start_time, end_time, total_files, completed, skipped, failed,
-  total_engines, completed_engines, status, '' AS logs`;
+  total_engines, completed_engines, status, json_extract(settings,'$.force') AS forced, '' AS logs`;
 
 export interface Run {
   id: string;
@@ -36,7 +37,7 @@ export interface Run {
   failed: number;
   total_engines: number;
   completed_engines: number;
-  status: 'running' | 'completed' | 'cancelled';
+  status: 'running' | 'completed' | 'cancelled' | 'interrupted';
   logs: string;
 }
 
@@ -140,6 +141,9 @@ export class SubsyncarrPlusDatabase {
 
     // Migration: Add logs column if it doesn't exist
     const columns = this.db.pragma('table_info(runs)') as Array<{ name: string }>;
+    if (!columns.some((col) => col.name === 'settings'))
+      this.db.exec("ALTER TABLE runs ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'");
+    this.db.exec('CREATE TABLE IF NOT EXISTS missing_media (path TEXT PRIMARY KEY, since INTEGER NOT NULL)');
     const hasLogsColumn = columns.some((col) => col.name === 'logs');
     if (!hasLogsColumn) {
       this.db.exec(`ALTER TABLE runs ADD COLUMN logs TEXT DEFAULT ''`);
@@ -207,6 +211,72 @@ export class SubsyncarrPlusDatabase {
   }
 
   // Run methods
+  getRunSettings(id: string): unknown {
+    const json = this.db.prepare('SELECT settings FROM runs WHERE id=?').pluck().get(id);
+    if (typeof json !== 'string') throw new Error('Run not found');
+    return JSON.parse(json);
+  }
+
+  saveRunSettings(id: string, settings: RunSettings) {
+    this.db.prepare('UPDATE runs SET settings=? WHERE id=?').run(JSON.stringify(settings), id);
+  }
+
+  retryPaths(id: string, resume: boolean): string[] {
+    return this.db
+      .prepare(
+        `SELECT file_path FROM file_results WHERE run_id=? AND status IN (${resume ? "'pending','processing'" : "'error'"}) ORDER BY id`,
+      )
+      .pluck()
+      .all(id) as string[];
+  }
+
+  async pruneMissingMedia(days: number, now = Date.now()) {
+    if (!Number.isFinite(days) || days < 1) return 0;
+    const cutoff = now - days * 86400000;
+    const page = this.db
+      .prepare(
+        `SELECT file_path AS path FROM processed_files WHERE file_path>?
+      UNION SELECT file_path FROM engine_failure_tracking WHERE file_path>?
+      UNION SELECT path FROM translation_history WHERE path>? ORDER BY path LIMIT 128`,
+      )
+      .pluck();
+    const forget = this.db.prepare('DELETE FROM missing_media WHERE path=?');
+    const mark = this.db.prepare('INSERT OR IGNORE INTO missing_media(path,since) VALUES (?,?)');
+    const expired = this.db.prepare('SELECT 1 FROM missing_media WHERE path=? AND since<=?');
+    const remove = this.db.transaction((file: string) => {
+      this.db.prepare('DELETE FROM processed_files WHERE file_path=?').run(file);
+      this.db.prepare('DELETE FROM engine_failure_tracking WHERE file_path=?').run(file);
+      this.db.prepare('DELETE FROM translation_history WHERE path=?').run(file);
+      forget.run(file);
+    });
+    let cursor = '',
+      removed = 0;
+    for (;;) {
+      const paths = page.all(cursor, cursor, cursor) as string[];
+      if (!paths.length) return removed;
+      for (const file of paths) {
+        cursor = file;
+        try {
+          await fs.promises.lstat(file);
+          forget.run(file);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
+          // Require a readable parent and two missing observations across the retention period.
+          try {
+            await fs.promises.access(path.dirname(file), fs.constants.R_OK | fs.constants.X_OK);
+          } catch {
+            continue;
+          }
+          mark.run(file, now);
+          if (expired.get(file, cutoff) && !fs.existsSync(file)) {
+            remove(file);
+            removed++;
+          }
+        }
+      }
+    }
+  }
+
   createRun(id: string, totalFiles: number): void {
     const stmt = this.db.prepare(`
       INSERT INTO runs (id, start_time, total_files, status)
@@ -248,9 +318,9 @@ export class SubsyncarrPlusDatabase {
 
     // Use transaction for atomicity
     const deleteFiles = this.db.prepare(
-      'DELETE FROM file_results WHERE run_id IN (SELECT id FROM runs WHERE start_time < ?)',
+      "DELETE FROM file_results WHERE run_id IN (SELECT id FROM runs WHERE start_time < ? AND status != 'running')",
     );
-    const deleteRuns = this.db.prepare('DELETE FROM runs WHERE start_time < ?');
+    const deleteRuns = this.db.prepare("DELETE FROM runs WHERE start_time < ? AND status != 'running'");
 
     const transaction = this.db.transaction(() => {
       deleteFiles.run(cutoffTime);

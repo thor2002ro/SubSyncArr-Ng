@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'async_hooks';
-import { DEFAULT_ENGINES } from './config';
+import { DEFAULT_ENGINES, getEnabledEngines } from './config';
 import { getSubsyncLanguage } from './subsyncLanguages';
 
 export const TRANSLATION_LANGUAGES = [
@@ -39,6 +39,10 @@ export function translationProviders(): string[] {
 
 export const RUN_FIELDS = {
   general: [
+    ['retry', 'Retry engines paused after failures', 'boolean'],
+    ['fallback', 'Try engines in order until one succeeds', 'boolean'],
+    ['autoAudio', 'Match audio to subtitle language', 'boolean'],
+    ['maxShift', 'Quality check · maximum shift in seconds (default 120)', 'integer', 1, 86400],
     ['force', 'Force run (replace existing outputs)', 'boolean'],
     ['concurrency', 'Concurrent files', 'integer', 1, 32],
     ['timeout', 'Engine timeout (seconds)', 'integer', 1, 86400],
@@ -68,15 +72,69 @@ export const RUN_FIELDS = {
 } as const;
 
 type Field = (typeof RUN_FIELDS)[keyof typeof RUN_FIELDS][number][0];
-export type RunSettings = Partial<Record<Field, number | string | boolean>> & { engines?: string[] };
-const current = new AsyncLocalStorage<RunSettings>();
+type Tuning = Partial<Record<Field, number | string | boolean>>;
+export interface Attempt {
+  engine: string;
+  settings: Tuning;
+}
+export type RunSettings = Tuning & { engines?: string[]; attempts?: Attempt[] };
+export const MAX_ATTEMPTS = 16;
+export const ATTEMPT_FIELDS = Object.fromEntries(
+  DEFAULT_ENGINES.map((engine) => [
+    engine,
+    [
+      'timeout',
+      'autoAudio',
+      'maxShift',
+      ...RUN_FIELDS[engine].map(([key]) => key).filter((key) => key !== 'translateTo'),
+    ],
+  ]),
+);
+
+export function enginesForRun(run: RunSettings) {
+  return run.attempts ? [...new Set(run.attempts.map((step) => step.engine))] : (run.engines ?? getEnabledEngines());
+}
+
+export function attemptSettings(run: RunSettings, step: Attempt): Tuning {
+  const values = { ...run, ...step.settings };
+  return Object.fromEntries(
+    ATTEMPT_FIELDS[step.engine]
+      .filter((key) => values[key as Field] !== undefined)
+      .map((key) => [key, values[key as Field]]),
+  );
+}
+
+function parseAttempt(value: unknown): Attempt {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).some((key) => key !== 'engine' && key !== 'settings')
+  )
+    throw new Error('Invalid retry attempt');
+  const { engine, settings = {} } = value as { engine: string; settings?: unknown };
+  if (typeof engine !== 'string' || !DEFAULT_ENGINES.some((name) => name === engine))
+    throw new Error('Invalid retry engine');
+  if (
+    !settings ||
+    typeof settings !== 'object' ||
+    Array.isArray(settings) ||
+    Object.keys(settings).some((key) => !ATTEMPT_FIELDS[engine].includes(key))
+  )
+    throw new Error(`Invalid attempt settings for ${engine}`);
+  return { engine, settings: parseRunSettings(settings) };
+}
+const current = new AsyncLocalStorage<RunSettings & { signal?: AbortSignal }>();
+export function currentSignal() {
+  return current.getStore()?.signal;
+}
 
 export function runSetting<K extends Field>(name: K): RunSettings[K] {
   return current.getStore()?.[name];
 }
 
-export function withRunSettings<T>(settings: RunSettings, work: () => T): T {
-  return current.run(settings, work);
+export function withRunSettings<T>(settings: RunSettings, work: () => T, signal?: AbortSignal): T {
+  return current.run({ ...settings, signal }, work);
 }
 
 export function parseRunSettings(input: unknown): RunSettings {
@@ -84,6 +142,12 @@ export function parseRunSettings(input: unknown): RunSettings {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid run settings');
   const settings: RunSettings = {};
   for (const [key, value] of Object.entries(input)) {
+    if (key === 'attempts') {
+      if (!Array.isArray(value) || !value.length || value.length > MAX_ATTEMPTS)
+        throw new Error(`Choose 1 to ${MAX_ATTEMPTS} retry attempts`);
+      settings.attempts = value.map(parseAttempt);
+      continue;
+    }
     if (key === 'engines') {
       if (
         !Array.isArray(value) ||
@@ -119,6 +183,10 @@ export function parseRunSettings(input: unknown): RunSettings {
     } else {
       throw new Error(`Invalid value for ${title}`);
     }
+  }
+  if (settings.attempts) {
+    settings.engines = enginesForRun(settings);
+    settings.fallback = true;
   }
   return settings;
 }

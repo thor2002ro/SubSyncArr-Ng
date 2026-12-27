@@ -26,7 +26,16 @@ export class LogFileManager {
     const logFilePath = this.getLogFilePath(runId);
 
     // Create write stream in append mode
-    this.currentLogStream = fs.createWriteStream(logFilePath, { flags: 'a' });
+    const stream = fs.createWriteStream(logFilePath, { flags: 'a' });
+    this.currentLogStream = stream;
+    stream.on('error', (error) => {
+      console.error('Run log unavailable:', logFilePath, error);
+      if (this.currentLogStream !== stream) return;
+      this.currentLogStream = null;
+      this.writeBuffer = [];
+      if (this.flushInterval) clearInterval(this.flushInterval);
+      this.flushInterval = null;
+    });
 
     // Start periodic flush
     this.flushInterval = setInterval(() => {
@@ -38,11 +47,16 @@ export class LogFileManager {
     if (runId !== this.currentRunId) {
       // If this is for a different run, write directly (shouldn't happen often)
       const logFilePath = this.getLogFilePath(runId);
-      fs.appendFileSync(logFilePath, message + '\n');
+      try {
+        fs.appendFileSync(logFilePath, message + '\n');
+      } catch (error) {
+        console.error('Run log unavailable:', logFilePath, error);
+      }
       return;
     }
 
     // Add to buffer for periodic flush
+    if (!this.currentLogStream) return;
     this.writeBuffer.push(message);
 
     // If buffer gets too large, flush immediately
@@ -59,11 +73,7 @@ export class LogFileManager {
     const content = this.writeBuffer.join('\n') + '\n';
     this.writeBuffer = [];
 
-    this.currentLogStream.write(content, (err) => {
-      if (err) {
-        console.error(`[${new Date().toISOString()}] Error writing to log file:`, err);
-      }
-    });
+    this.currentLogStream.write(content);
   }
 
   endRun(runId: string): void {

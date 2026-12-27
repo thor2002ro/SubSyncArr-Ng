@@ -28,8 +28,53 @@ class SubsyncarrPlusClient {
     this.initWebSocket();
     this.fetchInitialState();
     this.fetchConfigStatus();
+    this.refreshResources();
+    setInterval(() => {
+      if (!document.hidden) this.refreshResources();
+    }, 3000);
     this.clockTimer = setInterval(() => this.renderClock(), 1000);
     this.scheduleUpdateTimer = setInterval(() => this.fetchConfigStatus(), 60000);
+  }
+
+  async refreshResources() {
+    const bar = document.getElementById('resourceBar');
+    try {
+      const response = await fetch('/api/resources');
+      if (!response.ok) throw new Error();
+      const { cpu, ram, gpu, workers, capacity, etaMs } = await response.json();
+      const eta = etaMs ? new Date(Date.now() + etaMs).toLocaleTimeString() : workers ? 'Calculating…' : '—';
+      const items = [
+        ['CPU', cpu == null ? '—' : cpu + '%'],
+        ['RAM', ram + '%'],
+        ['GPU', gpu.length ? gpu.join('% / ') + '%' : 'Unavailable'],
+        ['Workers', workers + ' / ' + capacity],
+        ['Est. finish', eta],
+      ];
+      bar.replaceChildren(
+        ...items.map(([name, value]) => {
+          const item = document.createElement('span');
+          const strong = document.createElement('strong');
+          strong.textContent = value;
+          item.append(name + ' ', strong);
+          return item;
+        }),
+      );
+    } catch {
+      bar.textContent = 'System usage unavailable';
+    }
+  }
+
+  async replayRun(id, action, button) {
+    button.disabled = true;
+    try {
+      const response = await fetch(`/api/runs/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+      if (!response.ok) throw new Error((await response.json()).error);
+      this.setNotice('retry', '');
+    } catch (error) {
+      this.setNotice('retry', error.message);
+    } finally {
+      button.disabled = false;
+    }
   }
 
   setNotice(key, message) {
@@ -405,7 +450,11 @@ class SubsyncarrPlusClient {
       if (!button) return;
       const { action, path, engine, run, category } = button.dataset;
       if (action === 'log') this.showFileLog(path);
-      else if (action === 'skip') this.skipFile(path);
+      else if (action === 'retry' || action === 'resume') this.replayRun(run, action, button);
+      else if (action === 'rerun') {
+        if (!document.getElementById('fileListModal').classList.contains('hidden')) this.closeModal('fileListModal');
+        this.openRunSettings([path], false, true);
+      } else if (action === 'skip') this.skipFile(path);
       else if (action === 'reset') this.resetSkipStatus(path, engine, button);
       else if (action === 'run-log') this.viewLogs(run);
       else if (action === 'file-list') this.showFileList(run, category);
@@ -448,6 +497,12 @@ class SubsyncarrPlusClient {
     for (const id of ['closeRunSettings', 'cancelRunSettings']) {
       document.getElementById(id).addEventListener('click', () => this.closeModal('runSettingsModal'));
     }
+    document.getElementById('previewRun').addEventListener('click', () => {
+      if (document.getElementById('runSettingsForm').reportValidity()) this.submitRunSettings(true);
+    });
+    document.getElementById('runSettingsForm').addEventListener('input', () => {
+      this.invalidatePreview();
+    });
     document.getElementById('runSettingsForm').addEventListener('submit', (event) => {
       event.preventDefault();
       this.submitRunSettings();
@@ -609,6 +664,7 @@ class SubsyncarrPlusClient {
   }
 
   closeModal(id) {
+    if (id === 'runSettingsModal') this.invalidatePreview();
     document.getElementById(id).classList.add('hidden');
     if (id === 'fileLogsModal') {
       this.activeModalFile = null;
@@ -861,13 +917,119 @@ class SubsyncarrPlusClient {
     );
   }
 
-  async openRunSettings(paths = null, editActive = false) {
+  readTuning(container) {
+    const settings = {};
+    for (const input of container.querySelectorAll('[data-type]:not(:disabled)')) {
+      if (input.value === '') continue;
+      settings[input.name] =
+        input.dataset.type === 'boolean'
+          ? input.value === 'true'
+          : input.type === 'number'
+            ? Number(input.value)
+            : input.value;
+    }
+    return settings;
+  }
+
+  setupSequence(data, active, fields, engines) {
+    const editor = document.getElementById('sequenceEditor');
+    const toggle = document.getElementById('useSequence');
+    const body = document.getElementById('sequenceBody');
+    const list = document.getElementById('attemptList');
+    const add = document.getElementById('addAttempt');
+    const fallback = fields.querySelector('[name="fallback"]');
+    list.replaceChildren();
+    editor.hidden = !!active && !active.settings.attempts;
+    toggle.checked = !!active?.settings.attempts;
+    toggle.disabled = !!active;
+    add.hidden = !!active;
+    const update = () => {
+      this.invalidatePreview();
+      body.hidden = !toggle.checked;
+      engines.hidden = toggle.checked;
+      fallback.disabled = toggle.checked;
+      fallback.parentElement.hidden = toggle.checked;
+      add.disabled = list.children.length >= data.maxAttempts;
+      [...list.children].forEach((row, i) => {
+        row.querySelector('strong').textContent = 'Attempt ' + (i + 1);
+        row.querySelector('select').setAttribute('aria-label', 'Engine for attempt ' + (i + 1));
+        row.querySelector('.earlier').disabled = i === 0;
+        row.querySelector('.later').disabled = i === list.children.length - 1;
+        row.querySelector('.remove').disabled = list.children.length === 1;
+        row.querySelector('.duplicate').disabled = add.disabled;
+        row.disabled = !toggle.checked || !!active;
+      });
+    };
+    const append = (engine, settings = {}, after = null) => {
+      const row = document.createElement('fieldset');
+      row.className = 'attempt-row';
+      const header = document.createElement('div');
+      header.className = 'attempt-header';
+      const select = document.createElement('select');
+      for (const name of data.engines) select.add(new Option(name, name));
+      select.value = engine;
+      header.append(document.createElement('strong'), select);
+      const options = document.createElement('div');
+      options.className = 'attempt-options';
+      const render = (values) => {
+        options.replaceChildren();
+        for (const name of data.attemptFields[select.value]) {
+          const label = fields.querySelector(`[name="${name}"]`).parentElement.cloneNode(true);
+          const input = label.querySelector('input,select');
+          if (input.tagName === 'SELECT') {
+            input.options[0].text = 'Use run setting';
+            if (name === 'translateProvider') input.add(new Option('Google', 'google'));
+          } else input.placeholder = 'Use run setting';
+          input.value = values[name] ?? '';
+          options.append(label);
+        }
+      };
+      select.onchange = () => render({});
+      const button = (key, title, handler) => {
+        const control = document.createElement('button');
+        control.type = 'button';
+        control.className = 'btn small ' + key;
+        control.textContent = title;
+        control.hidden = !!active;
+        control.onclick = () => {
+          handler();
+          update();
+        };
+        header.append(control);
+      };
+      button('earlier', 'Move up', () => row.previousElementSibling.before(row));
+      button('later', 'Move down', () => row.nextElementSibling.after(row));
+      button('duplicate', 'Duplicate', () => append(select.value, this.readTuning(options), row));
+      button('remove', 'Remove', () => row.remove());
+      row.append(header, options);
+      if (after) after.after(row);
+      else list.append(row);
+      render(settings);
+      update();
+    };
+    toggle.onchange = () => {
+      if (toggle.checked && !list.children.length) {
+        const selected = [...engines.querySelectorAll('input:checked')].map((input) => input.value);
+        append(selected[0] || data.engines[0]);
+      }
+      update();
+    };
+    add.onclick = () => append(list.lastElementChild.querySelector('select').value);
+    for (const step of active?.settings.attempts ?? []) append(step.engine, step.settings);
+    update();
+  }
+
+  async openRunSettings(paths = null, editActive = false, retry = false) {
     this.openModal('runSettingsModal');
     const scope = document.getElementById('runSettingsScope');
     const fields = document.getElementById('runSettingsFields');
     const error = document.getElementById('runSettingsError');
     const submit = document.getElementById('submitRunSettings');
+    document.getElementById('sequenceEditor').hidden = true;
     scope.textContent = 'Loading settings…';
+    document.getElementById('previewRun').hidden = editActive;
+    document.getElementById('previewRun').disabled = true;
+    this.invalidatePreview();
     fields.replaceChildren();
     error.textContent = '';
     submit.disabled = true;
@@ -899,6 +1061,16 @@ class SubsyncarrPlusClient {
         label.append(input, engine);
         engines.append(label);
       }
+      if (!active) {
+        const first = document.createElement('select');
+        first.name = 'preferred';
+        first.add(new Option('Use listed order', ''));
+        for (const engine of data.engines) first.add(new Option(engine, engine));
+        const label = document.createElement('label');
+        label.append('First engine for fallback', first);
+        engines.append(label);
+      }
+      if (paths?.length === 1) scope.textContent = paths[0] + ' · ' + scope.textContent;
       fields.append(engines);
 
       for (const [group, options] of Object.entries(data.fields)) {
@@ -944,6 +1116,7 @@ class SubsyncarrPlusClient {
           }
           control.value =
             name === 'translateProvider' && active?.settings[name] === 'google' ? '' : (active?.settings[name] ?? '');
+          if (name === 'retry' && retry) control.value = 'true';
           if (name === 'force') control.value = String(active?.settings.force ?? false);
           control.disabled = !!active && (name === 'concurrency' || name === 'force');
           label.append(title, control);
@@ -951,6 +1124,8 @@ class SubsyncarrPlusClient {
         }
         fields.append(panel);
       }
+      this.setupSequence(data, active, fields, engines);
+      document.getElementById('previewRun').disabled = false;
       submit.disabled = false;
     } catch (failure) {
       scope.textContent = '';
@@ -958,38 +1133,77 @@ class SubsyncarrPlusClient {
     }
   }
 
-  async submitRunSettings() {
+  invalidatePreview() {
+    document.getElementById('previewResults').hidden = true;
+    if (!this.pendingPreview) return;
+    this.pendingPreview.abort();
+    this.pendingPreview = null;
+    document.getElementById('previewRun').disabled = false;
+    document.getElementById('submitRunSettings').disabled = false;
+  }
+
+  async submitRunSettings(preview = false) {
+    this.invalidatePreview();
+    const controller = preview ? new AbortController() : null;
+    this.pendingPreview = controller;
     const { active, paths } = this.runSettingsRequest;
     const fields = document.getElementById('runSettingsFields');
-    const settings = {};
-    if (!active)
+    const settings = this.readTuning(fields);
+    const sequence = document.getElementById('useSequence').checked;
+    if (!active && sequence) {
+      settings.attempts = [...document.querySelectorAll('#attemptList .attempt-row')].map((row) => ({
+        engine: row.querySelector('select').value,
+        settings: this.readTuning(row),
+      }));
+    } else if (!active) {
       settings.engines = [...fields.querySelectorAll('input[name="engines"]:checked')].map((input) => input.value);
-    for (const input of fields.querySelectorAll('[data-type]:not(:disabled)')) {
-      if (input.value === '') continue;
-      const type = input.dataset.type;
-      settings[input.name] =
-        type === 'boolean' ? input.value === 'true' : input.type === 'number' ? Number(input.value) : input.value;
     }
-
+    const preferred = fields.querySelector('[name="preferred"]')?.value;
     const submit = document.getElementById('submitRunSettings');
     const error = document.getElementById('runSettingsError');
+    const previewButton = document.getElementById('previewRun');
+    previewButton.disabled = true;
     submit.disabled = true;
     error.textContent = '';
     try {
+      if (settings.fallback && preferred) {
+        if (!settings.engines.includes(preferred)) throw new Error('Select the preferred engine above.');
+        settings.engines = [preferred, ...settings.engines.filter((name) => name !== preferred)];
+      }
       const response = await fetch(
-        active ? `/api/run/${encodeURIComponent(active.runId)}/settings` : '/api/run/start',
+        preview
+          ? '/api/run/preview'
+          : active
+            ? `/api/run/${encodeURIComponent(active.runId)}/settings`
+            : '/api/run/start',
         {
+          signal: controller?.signal,
           method: active ? 'PUT' : 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(active ? settings : { paths, settings }),
         },
       );
       if (!response.ok) throw new Error((await response.json()).error || `HTTP ${response.status}`);
+      if (preview) {
+        const { rows } = await response.json();
+        if (controller.signal.aborted) return;
+        const results = document.getElementById('previewResults');
+        results.textContent =
+          'Preview only · no files changed\n' +
+          (rows.map((row) => row.path + '\n  ' + row.action).join('\n') || 'No subtitles found');
+        results.hidden = false;
+        results.focus();
+        return;
+      }
       this.closeModal('runSettingsModal');
     } catch (failure) {
-      error.textContent = failure.message;
+      if (!controller?.signal.aborted) error.textContent = failure.message;
     } finally {
-      submit.disabled = false;
+      if (!controller?.signal.aborted) {
+        this.pendingPreview = null;
+        previewButton.disabled = false;
+        submit.disabled = false;
+      }
     }
   }
 
@@ -1286,7 +1500,7 @@ class SubsyncarrPlusClient {
             skipped: ['warn', '↷ Skipped'],
             error: ['fail', '× Failed'],
           }[file.status];
-          return `<tr><td class="file">${this.fileNameCell(file)}</td><td><span class="tag ${status[0]}">${status[1]}</span></td><td>${this.engineChips(file, engineNames)}</td><td><div class="file-detail ${failures.length ? 'amber' : 'muted'}" title="${this.escapeHtml(detail)}">${this.escapeHtml(detail)}</div></td><td class="file-engine-time">${this.fileTime(file)}</td><td>${this.fileAction(file.file_path, 'log', 'Log')}</td></tr>`;
+          return `<tr><td class="file">${this.fileNameCell(file)}</td><td><span class="tag ${status[0]}">${status[1]}</span></td><td>${this.engineChips(file, engineNames)}</td><td><div class="file-detail ${failures.length ? 'amber' : 'muted'}" title="${this.escapeHtml(detail)}">${this.escapeHtml(detail)}</div></td><td class="file-engine-time">${this.fileTime(file)}</td><td>${this.fileAction(file.file_path, 'log', 'Log')}${!this.state.isRunning ? this.fileAction(file.file_path, 'rerun', 'Choose engines') : ''}</td></tr>`;
         })
         .join('') ||
       `<tr><td colspan="6" class="empty-state">${unavailable ? 'File results unavailable. Refresh the page to retry.' : completed.length ? 'No subtitles match these filters.' : 'No file results to display.'}</td></tr>`;
@@ -1384,6 +1598,25 @@ class SubsyncarrPlusClient {
     this.closeModal('fileLogsModal');
   }
 
+  attemptHistory(engines) {
+    const steps = Object.values(SubsyncarrDashboard.engineResults(engines))
+      .flatMap((result) => result.attempts || [])
+      .sort((a, b) => a.number - b.number);
+    if (!steps.length) return '';
+    const items = steps.map((step) => {
+      const state = step.skipped ? 'Skipped' : step.success ? 'Passed' : 'Failed';
+      const tuning =
+        Object.entries(step.settings)
+          .map(([name, value]) => name + '=' + value)
+          .join(', ') || 'Defaults';
+      const translation = step.translation
+        ? `<div>Translation · ${step.translation.success ? (step.translation.skipped ? 'Skipped' : 'Passed') : 'Failed'} · ${this.escapeHtml(step.translation.message)}</div>`
+        : '';
+      return `<li><strong>${this.escapeHtml(step.engine)} · ${state} · ${step.duration} ms</strong><div>${this.escapeHtml(tuning)}</div><div>${this.escapeHtml(step.message)}</div>${translation}</li>`;
+    });
+    return `<details class="attempt-history"><summary>Retry sequence · ${steps.length} steps</summary><ol>${items.join('')}</ol></details>`;
+  }
+
   renderEngineResults(engines, filePath) {
     const aggregate = engines.all?.message;
     const results = Object.entries(SubsyncarrDashboard.engineResults(engines))
@@ -1401,7 +1634,9 @@ class SubsyncarrPlusClient {
         return `<div class="engine-result ${status}"><div class="engine-result-row"><span>${icon} ${this.escapeHtml(name)}</span><span class="duration">${SubsyncarrDashboard.formatDuration(result.duration)}</span>${reset}</div>${result.message ? `<div class="engine-error-message">${this.escapeHtml(result.message)}</div>` : ''}</div>${detail}`;
       })
       .join('');
-    return results || (aggregate ? `<p class="muted">${this.escapeHtml(aggregate)}</p>` : '');
+    return (
+      this.attemptHistory(engines) + results || (aggregate ? `<p class="muted">${this.escapeHtml(aggregate)}</p>` : '')
+    );
   }
 
   async resetSkipStatus(filePath, engine, buttonEl) {
@@ -1464,7 +1699,7 @@ class SubsyncarrPlusClient {
               ? SubsyncarrDashboard.formatDuration(Date.now() - run.start_time)
               : '—';
           const status = ['running', 'completed', 'cancelled'].includes(run.status) ? run.status : 'idle';
-          return `<tr><td title="${this.escapeHtml(new Date(run.start_time).toLocaleString())}">${this.escapeHtml(new Date(run.start_time).toLocaleString())}</td><td><span class="status-badge ${status}">${this.escapeHtml(run.status)}</span></td><td>${run.total_files}</td>${statCell(counts.completed, 'completed', 'stat-completed')}${statCell(counts.skipped, 'skipped', 'stat-skipped')}${statCell(counts.failed, 'failed', 'stat-failed')}${['ffsubsync', 'autosubsync', 'alass', 'subsync'].map((name) => this.renderEngineCell(stats[name], detailsAvailable)).join('')}<td class="mono muted">${duration}</td><td><button class="btn small" type="button" data-action="run-log" data-run="${this.escapeHtml(run.id)}">Logs</button></td></tr>`;
+          return `<tr><td title="${this.escapeHtml(new Date(run.start_time).toLocaleString())}">${this.escapeHtml(new Date(run.start_time).toLocaleString())}</td><td><span class="status-badge ${status}">${this.escapeHtml(run.status)}</span></td><td>${run.total_files}</td>${statCell(counts.completed, 'completed', 'stat-completed')}${statCell(counts.skipped, 'skipped', 'stat-skipped')}${statCell(counts.failed, 'failed', 'stat-failed')}${['ffsubsync', 'autosubsync', 'alass', 'subsync'].map((name) => this.renderEngineCell(stats[name], detailsAvailable)).join('')}<td class="mono muted">${duration}</td><td><button class="btn small" type="button" data-action="run-log" data-run="${this.escapeHtml(run.id)}">Logs</button>${!this.state.isRunning && counts.failed ? `<button class="btn small" type="button" data-action="retry" data-run="${this.escapeHtml(run.id)}" title="Use saved run settings for failed files">${run.forced ? 'Force retry failed' : 'Retry failed'}</button>` : ''}${!this.state.isRunning && run.status === 'interrupted' ? `<button class="btn small" type="button" data-action="resume" data-run="${this.escapeHtml(run.id)}">${run.forced ? 'Resume forced run' : 'Resume'}</button>` : ''}</td></tr>`;
         })
         .join('') || '<tr><td colspan="12" class="no-data">No runs yet. Your scan history will appear here.</td></tr>';
   }
@@ -1549,6 +1784,8 @@ class SubsyncarrPlusClient {
           const skipReason = category === 'skipped' ? this.renderFileSkipReason(file) : '';
           return `<div class="file-list-item">
             <div class="file-list-item-name">${this.escapeHtml(name)}</div>
+            ${!this.state.isRunning ? this.fileAction(file.file_path, 'rerun', 'Choose engines') : ''}
+            ${this.attemptHistory(file.engines)}
             ${skipReason}
             ${errors}
           </div>`;

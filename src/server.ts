@@ -1,4 +1,12 @@
-import { parseRunSettings, RUN_FIELDS, TRANSLATION_LANGUAGES, translationProviders } from './runSettings';
+import { resourceUsage } from './resources';
+import {
+  ATTEMPT_FIELDS,
+  MAX_ATTEMPTS,
+  parseRunSettings,
+  RUN_FIELDS,
+  TRANSLATION_LANGUAGES,
+  translationProviders,
+} from './runSettings';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
@@ -23,7 +31,40 @@ async function browseEntryTime(path: string): Promise<number | null> {
   }
 }
 
+function selectedPaths(paths: string[], engines?: string[], filesOnly = false) {
+  const defaults = getScanConfig();
+  const roots = defaults.includePaths.filter((root) => fs.existsSync(root)).map((root) => fs.realpathSync(root));
+  const isSource = sourceSubtitleFilter(engines);
+  const includePaths = [...new Set<string>(paths.map((path) => resolvePath(path)))];
+  for (const path of includePaths) {
+    const real = fs.realpathSync(path);
+    const withinRoot = roots.some((root) => real === root || real.startsWith(root.endsWith('/') ? root : root + '/'));
+    const excluded = defaults.excludePaths.some((exclude) => path.startsWith(exclude) || real.startsWith(exclude));
+    if (!withinRoot || excluded)
+      throw new Error('Select a path within the configured scan roots and outside excluded folders');
+    const info = fs.lstatSync(path);
+    if (/(^|\/)\.subsync-(?:orphan-)?[a-z0-9]{6}(\/|$)/i.test(real))
+      throw new Error('Cannot scan staging or quarantine folders');
+    if ((filesOnly || !fs.statSync(real).isDirectory()) && !(info.isFile() && isSource(basename(path)))) {
+      throw new Error('Select a folder or a source SRT file');
+    }
+  }
+  return { includePaths, excludePaths: defaults.excludePaths };
+}
+
 export class SubsyncarrPlusServer {
+  async retryRun(id: string, resume: boolean) {
+    const db = this.stateManager.getDatabase();
+    const run = db.getRun(id);
+    if (!run || run.status === 'running' || (resume && run.status !== 'interrupted'))
+      throw new Error('Run is not eligible');
+    const settings = parseRunSettings(db.getRunSettings(id));
+    const paths = db.retryPaths(id, resume).filter((file) => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile());
+    if (!paths.length) throw new Error('No matching files remain on disk');
+    const config = selectedPaths(paths, settings.engines, true);
+    return this.coordinator.startRun(config, { ...settings, retry: !resume || settings.retry });
+  }
+
   private app = express();
   private httpServer = createServer(this.app);
   private wss = new WebSocketServer({ noServer: true, path: '/ws' });
@@ -179,6 +220,10 @@ export class SubsyncarrPlusServer {
       }
     });
 
+    this.app.get('/api/resources', async (_req, res) => {
+      res.json({ ...(await resourceUsage()), ...this.coordinator.engine.metrics() });
+    });
+
     // Get current status
     this.app.get('/api/status', (req, res) => {
       console.log(`[${new Date().toISOString()}] GET /api/status`);
@@ -229,6 +274,8 @@ export class SubsyncarrPlusServer {
     this.app.get('/api/run/settings', (_req, res) => {
       res.json({
         fields: RUN_FIELDS,
+        attemptFields: ATTEMPT_FIELDS,
+        maxAttempts: MAX_ATTEMPTS,
         translationLanguages: TRANSLATION_LANGUAGES,
         translationProviders: translationProviders(),
         engines: DEFAULT_ENGINES,
@@ -245,7 +292,9 @@ export class SubsyncarrPlusServer {
       try {
         const settings = parseRunSettings(req.body);
         if (settings.engines !== undefined || settings.concurrency !== undefined || settings.force !== undefined) {
-          return res.status(400).json({ error: 'Enabled engines, force mode and concurrency are locked after launch' });
+          return res
+            .status(400)
+            .json({ error: 'Retry sequence, engines, force mode and concurrency are locked after launch' });
         }
         this.coordinator.updateActiveSettings(settings);
         return res.json({ success: true });
@@ -254,7 +303,17 @@ export class SubsyncarrPlusServer {
       }
     });
 
-    this.app.post('/api/run/start', async (req, res) => {
+    this.app.post('/api/runs/:id/:action', async (req, res) => {
+      if (!['retry', 'resume'].includes(req.params.action)) return res.sendStatus(404);
+      if (this.coordinator.isRunning()) return res.status(409).json({ error: 'A run is already in progress' });
+      try {
+        return res.json({ runId: await this.retryRun(req.params.id, req.params.action === 'resume') });
+      } catch (error) {
+        return res.status(400).json({ error: (error as Error).message });
+      }
+    });
+
+    this.app.post(['/api/run/start', '/api/run/preview'], async (req, res) => {
       if (this.coordinator.isRunning()) {
         return res.status(409).json({ error: 'A run is already in progress' });
       }
@@ -269,36 +328,15 @@ export class SubsyncarrPlusServer {
           if (!Array.isArray(paths) || !paths.length || paths.some((path) => typeof path !== 'string')) {
             return res.status(400).json({ error: 'Select at least one folder or SRT file' });
           }
-          const defaults = getScanConfig();
-          const roots = defaults.includePaths
-            .filter((root) => fs.existsSync(root))
-            .map((root) => fs.realpathSync(root));
-          const isSource = sourceSubtitleFilter(settings.engines);
-          const includePaths = [...new Set<string>(paths.map((path) => resolvePath(path)))];
-          for (const path of includePaths) {
-            const real = fs.realpathSync(path);
-            const withinRoot = roots.some(
-              (root) => real === root || real.startsWith(root.endsWith('/') ? root : root + '/'),
-            );
-            const excluded = defaults.excludePaths.some(
-              (exclude) => path.startsWith(exclude) || real.startsWith(exclude),
-            );
-            if (!withinRoot || excluded)
-              return res
-                .status(400)
-                .json({ error: 'Select a path within the configured scan roots and outside excluded folders' });
-            const info = fs.lstatSync(path);
-            if (!fs.statSync(real).isDirectory() && !(info.isFile() && isSource(basename(path)))) {
-              return res.status(400).json({ error: 'Select a folder or a source SRT file' });
-            }
-          }
-          config = { includePaths, excludePaths: defaults.excludePaths };
+          config = selectedPaths(paths, settings.engines);
         }
       } catch (error) {
         return res.status(400).json({ error: (error as Error).message });
       }
 
       try {
+        if (req.path.endsWith('/preview'))
+          return res.json({ rows: await this.coordinator.engine.preview(config, settings) });
         return res.json({ runId: await this.coordinator.startRun(config, settings) });
       } catch (error) {
         return res.status(500).json({ error: (error as Error).message });

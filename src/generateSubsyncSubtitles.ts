@@ -1,25 +1,23 @@
 import { standaloneHistory, translationPath, TranslationRecord } from './translationHistory';
 import { computeSrtFingerprint } from './fingerprint';
-import { runSetting } from './runSettings';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
+import { currentSignal, runSetting } from './runSettings';
+import { selectAudio, subtitleLanguage } from './audioTrack';
 import { publishSubtitle } from './subtitleOutput';
 import { mkdtemp, rm } from 'fs/promises';
 import { homedir } from 'os';
-import { basename, dirname, join, resolve } from 'path';
+import { dirname, join, resolve } from 'path';
 import { getSuffixConfig } from './config';
 import {
   buildOutputPath,
-  ENGINE_OUTPUT_LIMIT,
   execPromise,
   getTimeoutMs,
+  remainingTimeout,
   isNonEmptyFile,
   ProcessingResult,
 } from './helpers';
 import { withUtf8Subtitle } from './subtitleEncoding';
 import { getSubsyncLanguage } from './subsyncLanguages';
 
-const execFileAsync = promisify(execFile);
 const pendingStarts = new Map<string, Promise<void>>();
 
 async function reserveStartup(lockPath: string, deadline: number): Promise<() => void> {
@@ -37,12 +35,17 @@ async function reserveStartup(lockPath: string, deadline: number): Promise<() =>
     if (pendingStarts.get(key) === tail) pendingStarts.delete(key);
   });
   let timer: NodeJS.Timeout | undefined;
+  const signal = currentSignal();
+  let abort: (() => void) | undefined;
   try {
+    signal?.throwIfAborted();
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('Timed out waiting for SubSync model preparation');
     await Promise.race([
       previous,
       new Promise<never>((_, reject) => {
+        abort = () => reject(signal?.reason);
+        signal?.addEventListener('abort', abort, { once: true });
         timer = setTimeout(() => reject(new Error('Timed out waiting for SubSync model preparation')), remaining);
       }),
     ]);
@@ -52,40 +55,8 @@ async function reserveStartup(lockPath: string, deadline: number): Promise<() =>
     throw error;
   } finally {
     if (timer) clearTimeout(timer);
+    if (abort) signal?.removeEventListener('abort', abort);
   }
-}
-
-async function detectReferenceLanguage(
-  videoPath: string,
-  refStream: string | undefined,
-  timeoutMs: number,
-): Promise<string> {
-  // The bundled PATH wrapper forks a child; probing the binary directly keeps
-  // timeout termination attached to the actual process doing media I/O.
-  const executable = process.env.SUBSYNC_FFPROBE_PATH || '/usr/bin/ffprobe';
-  const { stdout } = await execFileAsync(
-    executable,
-    ['-v', 'error', '-show_entries', 'stream=index,codec_type:stream_tags=language', '-of', 'json', videoPath],
-    { timeout: Math.min(timeoutMs, 30000) },
-  ).catch((error: Error & { code?: string | number; killed?: boolean; signal?: string; stderr?: string }) => {
-    const reason = error.killed && error.signal === 'SIGTERM' ? 'timed out' : `failed (${error.code ?? error.signal})`;
-    const detail = error.stderr?.trim().slice(-ENGINE_OUTPUT_LIMIT);
-    throw new Error(`ffprobe ${reason}: ${videoPath}${detail ? `\n${detail}` : ''}`);
-  });
-  const probe = JSON.parse(stdout) as {
-    streams?: { index: number; codec_type?: string; tags?: { language?: string } }[];
-  };
-  const stream = refStream
-    ? probe.streams?.find((entry) => entry.index === Number(refStream) - 1)
-    : probe.streams?.find((entry) => entry.codec_type === 'audio');
-  if (!stream || stream.codec_type !== 'audio') {
-    throw new Error('Selected reference stream is not audio or no audio stream was found');
-  }
-  const language = stream.tags?.language && getSubsyncLanguage(stream.tags.language);
-  if (!language) {
-    throw new Error('Cannot determine a supported audio language from metadata; set SUBSYNC_REF_LANG');
-  }
-  return language;
 }
 
 export async function generateSubsyncSubtitles(
@@ -103,7 +74,6 @@ export async function generateSubsyncSubtitles(
   const python = process.env.SUBSYNC_PYTHON || '/opt/subsync/bin/python';
   const bridge = join(__dirname, 'subsyncBridge.py');
   const deadline = Date.now() + getTimeoutMs();
-  const remainingTimeout = () => Math.max(1, deadline - Date.now());
   let tempDir: string | undefined;
   let releaseStartup: (() => void) | undefined;
   const translate = async (freshSync = false) => {
@@ -137,7 +107,7 @@ export async function generateSubsyncSubtitles(
       history.saveTranslation(translatedPath, { synced, translated, retry: true, pending });
       tempDir ??= await mkdtemp(join(dirname(outputPath), '.subsync-'));
       const staged = join(tempDir, 'translated.srt');
-      await execPromise(python, remainingTimeout(), undefined, [
+      await execPromise(python, remainingTimeout(deadline), undefined, [
         bridge,
         '--translate-srt',
         outputPath,
@@ -151,7 +121,7 @@ export async function generateSubsyncSubtitles(
         throw new Error('Synchronized subtitle changed during translation');
       if (translated && !force && translated !== (await computeSrtFingerprint(translatedPath)))
         throw new Error('Translation changed during retry');
-      if (!publishSubtitle(staged, translatedPath, force || !!translated))
+      if (!publishSubtitle(staged, translatedPath, outputPath, deadline, true, force || !!translated))
         throw new Error('Translation destination changed during processing');
       history.saveTranslation(translatedPath, { synced, translated: fingerprint, retry: false, pending });
       const message = `Translated subtitle saved: ${translatedPath}`;
@@ -170,14 +140,9 @@ export async function generateSubsyncSubtitles(
       return { success: true, message: `Skipping ${outputPath} - already processed`, translation, skipped: true };
     }
     // Read the original name: encoding normalization can replace it with input.srt.
-    const languageTag = basename(srtPath).match(/\.([a-z]{2,3})(?:\.(?:forced|sdh|cc|hi))*\.srt$/i)?.[1];
     const configuredSubLang = String(runSetting('subtitleLanguage') ?? process.env.SUBSYNC_SUB_LANG ?? '');
     const configuredRefLang = String(runSetting('refLanguage') ?? process.env.SUBSYNC_REF_LANG ?? '');
-    const subLang = configuredSubLang
-      ? getSubsyncLanguage(configuredSubLang)
-      : languageTag
-        ? getSubsyncLanguage(languageTag)
-        : undefined;
+    const subLang = configuredSubLang ? getSubsyncLanguage(configuredSubLang) : subtitleLanguage(srtPath);
     let refLang = configuredRefLang ? getSubsyncLanguage(configuredRefLang) : undefined;
     if (configuredSubLang && !subLang) {
       throw new Error(`SUBSYNC_SUB_LANG is unsupported by SubSync: ${process.env.SUBSYNC_SUB_LANG}`);
@@ -197,13 +162,24 @@ export async function generateSubsyncSubtitles(
     if (gpuWhisper && jobs !== '1') {
       onLog?.(`Whisper Vulkan limits decoder workers to 1 per file (requested ${jobs}).\n`);
     }
-    const refStream = String(runSetting('refStream') ?? process.env.SUBSYNC_REF_STREAM ?? '');
+    let refStream = String(runSetting('refStream') ?? process.env.SUBSYNC_REF_STREAM ?? '');
     if (refStream && !/^[1-9]\d*$/.test(refStream)) {
       throw new Error('SUBSYNC_REF_STREAM must be a positive, 1-based stream number');
     }
     const lockPath = process.env.SUBSYNC_LOCK_PATH || join(homedir(), '.config', 'subsync', '.subsyncarr.lock');
     releaseStartup = await reserveStartup(lockPath, deadline);
-    if (!refLang) refLang = await detectReferenceLanguage(videoPath, refStream, remainingTimeout());
+    if (!refLang || (!refStream && runSetting('autoAudio'))) {
+      const track = await selectAudio(
+        videoPath,
+        runSetting('autoAudio') === false ? undefined : refLang || subLang,
+        remainingTimeout(deadline),
+        refStream,
+      );
+      refStream = String(track.index + 1);
+      refLang ||= track.language || undefined;
+      if (!refLang) throw new Error('Cannot determine a supported audio language from metadata; set SUBSYNC_REF_LANG');
+      onLog?.(`Selected audio stream ${refStream} (${refLang})`);
+    }
 
     tempDir = await mkdtemp(join(dirname(outputPath), '.subsync-'));
     const tempOutput = join(tempDir, 'output.subsync.srt');
@@ -236,7 +212,7 @@ export async function generateSubsyncSubtitles(
       console.log(`${new Date().toLocaleString()} Processing: subsync ${JSON.stringify(args)}`);
       const { stdout, stderr } = await execPromise(
         python,
-        remainingTimeout(),
+        remainingTimeout(deadline),
         onLog,
         [bridge, '--notify-ready', lockPath, ...args],
         releaseStartup,
@@ -244,7 +220,7 @@ export async function generateSubsyncSubtitles(
       if (!isNonEmptyFile(tempOutput)) {
         throw Object.assign(new Error('SubSync did not produce a non-empty subtitle file'), { stdout, stderr });
       }
-      if (!publishSubtitle(tempOutput, outputPath)) {
+      if (!publishSubtitle(tempOutput, outputPath, inputPath, deadline)) {
         return {
           success: true,
           skipped: true,

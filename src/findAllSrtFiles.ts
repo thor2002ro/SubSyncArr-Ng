@@ -4,10 +4,10 @@ import { basename, extname, join } from 'path';
 import { getEnabledEngines, getSuffixConfig, ScanConfig, validateOutputSuffixes } from './config';
 import { buildOutputPath, isNonEmptyFile } from './helpers';
 
-function isAlreadySynced(srtPath: string, engines: string[]): boolean {
+function isAlreadySynced(srtPath: string, engines: string[], autoSkipForced: unknown): boolean {
   const suffixConfig = getSuffixConfig();
   const isForced = /\.forced\.srt$/i.test(srtPath) || /[-._]forced[-._]/i.test(srtPath);
-  const skipForcedAutosubsync = process.env.AUTOSUBSYNC_SKIP_FORCED !== 'false';
+  const skipForcedAutosubsync = autoSkipForced ?? process.env.AUTOSUBSYNC_SKIP_FORCED !== 'false';
 
   return engines.every((engine) => {
     if (engine === 'autosubsync' && isForced && skipForcedAutosubsync) {
@@ -47,6 +47,7 @@ export interface ScanResult {
   files: string[];
   skippedCount: number;
   skippedFiles: string[];
+  scanErrors?: { path: string; message: string }[];
 }
 
 export async function findAllSrtFiles(
@@ -55,12 +56,19 @@ export async function findAllSrtFiles(
   translateTo?: string,
   force = false,
   history = standaloneHistory,
+  autoSkipForced?: unknown,
 ): Promise<ScanResult> {
   validateOutputSuffixes(engines, translateTo);
   const languages =
     process.env.SYNC_LANGUAGES?.split(',')
       .map((l) => l.trim())
       .filter(Boolean) || [];
+  const scanErrors: NonNullable<ScanResult['scanErrors']> = [];
+  function report(path: string, error: unknown) {
+    const message = `Cannot scan ${path}: ${String(error)}`;
+    console.warn(message);
+    scanErrors.push({ path, message });
+  }
   const files: string[] = [];
   const skippedFiles: string[] = [];
   let skippedCount = 0;
@@ -74,7 +82,7 @@ export async function findAllSrtFiles(
   async function add(path: string) {
     if (seen.has(path) || !isSource(basename(path))) return;
     seen.add(path);
-    if (!force && isAlreadySynced(path, engines)) {
+    if (!force && isAlreadySynced(path, engines, autoSkipForced)) {
       if (translateTo && engines.includes('subsync')) {
         const suffix = getSuffixConfig().subsync;
         if (
@@ -106,10 +114,14 @@ export async function findAllSrtFiles(
     for (const entry of entries) {
       const fullPath = join(directory, entry.name);
 
-      if (entry.isDirectory()) {
-        if (!/^\.subsync-[a-z0-9]{6}$/i.test(entry.name)) await scan(fullPath);
-      } else if (entry.isFile() && matchesLanguageFilter(entry.name, languages)) {
-        await add(fullPath);
+      try {
+        if (entry.isDirectory()) {
+          if (!/^\.subsync-(?:orphan-)?[a-z0-9]{6}$/i.test(entry.name)) await scan(fullPath);
+        } else if (entry.isFile() && matchesLanguageFilter(entry.name, languages)) {
+          await add(fullPath);
+        }
+      } catch (error) {
+        report(fullPath, error);
       }
     }
   }
@@ -117,13 +129,17 @@ export async function findAllSrtFiles(
   // Scan all included paths
   for (const includePath of config.includePaths) {
     if (config.excludePaths.some((exclude) => includePath.startsWith(exclude))) continue;
-    if ((await stat(includePath)).isFile()) await add(includePath);
-    else await scan(includePath);
+    try {
+      if ((await stat(includePath)).isFile()) await add(includePath);
+      else await scan(includePath);
+    } catch (error) {
+      report(includePath, error);
+    }
   }
 
   if (skippedCount > 0) {
     console.log(`${new Date().toLocaleString()} Skipped ${skippedCount} already-synced SRT files`);
   }
 
-  return { files, skippedCount, skippedFiles };
+  return { files, skippedCount, skippedFiles, scanErrors };
 }
