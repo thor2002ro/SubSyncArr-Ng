@@ -1,0 +1,289 @@
+--- a/setup.py
++++ b/setup.py
+@@ -98,7 +98,6 @@
+ 
+         sphinx_libs = [
+                 'pocketsphinx',
+-                'sphinxbase',
+                 ]
+ 
+         if use_pkg_config:
+--- a/gizmo/general/logger.cpp
++++ b/gizmo/general/logger.cpp
+@@ -1,6 +1,6 @@
+ #include "logger.h"
+ #include "text/utf8.h"
+-#include <sphinxbase/err.h>
++#include <pocketsphinx/err.h>
+ #include <string>
+ #include <cstdarg>
+ 
+@@ -60,7 +60,7 @@
+ {
+ 	(void) user_data;
+ 
+-	if (g_loggerCallback && level != ERR_INFOCONT && level >= g_sphinxLogLevel)
++	if (g_loggerCallback && level >= g_sphinxLogLevel)
+ 	{
+ 		char line[MAX_LOG_SIZE];
+ 		va_list args;
+@@ -73,7 +73,6 @@
+ 		{
+ 			case ERR_DEBUG:    lvl = LOG_DEBUG;    break;
+ 			case ERR_INFO:     lvl = LOG_DEBUG;    break;
+-			case ERR_INFOCONT: lvl = LOG_DEBUG;    break;
+ 			case ERR_WARN:     lvl = LOG_WARNING;  break;
+ 			case ERR_ERROR:    lvl = LOG_ERROR;    break;
+ 			case ERR_FATAL:    lvl = LOG_CRITICAL; break;
+--- a/gizmo/media/speechrec.h
++++ b/gizmo/media/speechrec.h
+@@ -5,6 +5,7 @@
+ #include "text/words.h"
+ #include <pocketsphinx.h>
+ #include <string>
++#include <vector>
+ 
+ 
+ class SpeechRecognition : public AVOutput
+@@ -38,7 +39,12 @@
+ 
+ 	private:
+ 		ps_decoder_t *m_ps;
+-		cmd_ln_t *m_config;
++		ps_config_t *m_config;
++		ps_endpointer_t *m_endpoint = nullptr;
++		std::vector<int16_t> m_pending;
++		double m_origin = -1;
++		void process(const int16_t *samples, size_t count);
++		void resetEndpoint();
+ 
+ 		bool m_utteranceStarted;
+ 
+--- a/gizmo/media/speechrec.cpp
++++ b/gizmo/media/speechrec.cpp
+@@ -1,7 +1,7 @@
+ #include "speechrec.h"
+ #include "text/utf8.h"
+ #include "general/exception.h"
+-#include <cstring>
++#include <algorithm>
+ #include <cstdint>
+ 
+ using namespace std;
+@@ -17,45 +17,28 @@
+ 	m_minProb(1.0f),
+ 	m_minLen(0)
+ {
+-	m_config = cmd_ln_parse_r(NULL, ps_args(), 0, NULL, TRUE);
++	m_config = ps_config_init(nullptr);
+ 	if (m_config == NULL)
+ 		throw EXCEPTION("can't init Sphinx configuration")
+-			.module("SpeechRecognition", "cmd_ln_parse_r");
++			.module("SpeechRecognition", "ps_config_init");
+ }
+ 
+ SpeechRecognition::~SpeechRecognition()
+ {
+-	cmd_ln_free_r(m_config);
++	if (m_ps) ps_free(m_ps);
++	if (m_endpoint) ps_endpointer_free(m_endpoint);
++	ps_config_free(m_config);
+ }
+ 
+ void SpeechRecognition::setParam(const string &key, const string &val)
+ {
+-	arg_t const *args = ps_args();
+-
+-	for (size_t i = 0; args[i].name != NULL; i++)
+-	{
+-		if (key == args[i].name)
+-		{
+-			int type = args[i].type;
+-			if (type & ARG_INTEGER)
+-				cmd_ln_set_int_r(m_config, key.c_str(), atol(val.c_str()));
+-			else if (type & ARG_FLOATING)
+-				cmd_ln_set_float_r(m_config, key.c_str(), atof(val.c_str()));
+-			else if (type & ARG_STRING)
+-				cmd_ln_set_str_r(m_config, key.c_str(), val.c_str());
+-			else if (type & ARG_BOOLEAN)
+-				cmd_ln_set_boolean_r(m_config, key.c_str(),
+-						!(val.empty() || val == "0"));
+-			else
+-				throw EXCEPTION("invalid parameter type")
+-					.module("SpeechRecognition", "setParameter")
+-					.add("parameter", key)
+-					.add("value", val)
+-					.add("type", type);
+-
+-			return;
+-		}
+-	}
++	const auto name = key.substr(!key.empty() && key.front() == '-');
++	// PocketSphinx 5 moved silence detection to the external endpointer.
++	if (name == "remove_silence" || name == "vad_threshold" || name == "vad_prespeech"
++			|| name == "vad_postspeech" || name == "vad_startspeech")
++		return;
++	if (ps_config_set_str(m_config, name.c_str(), val.c_str()))
++		return;
+ 
+ 	throw EXCEPTION("parameter not supported")
+ 		.module("SpeechRecognition", "setParameter")
+@@ -89,99 +72,93 @@
+ 		throw EXCEPTION("can't init Sphinx engine")
+ 			.module("SpeechRecognition", "ps_init");
+ 
+-	int32_t frate = cmd_ln_int32_r(m_config, "-frate");
++	int32_t frate = ps_config_int(m_config, "frate");
+ 	m_framePeriod = 1.0 / (double)frate;
+ 
+ 	if (frate == 0)
+ 		throw EXCEPTION("can't get frame rate value")
+-			.module("SpeechRecognition", "cmd_ln_int32_r");
++			.module("SpeechRecognition", "ps_config_int");
+ 
+-	if (ps_start_utt(m_ps))
+-		throw EXCEPTION("can't start speech recognition")
+-			.module("SpeechRecognition", "ps_start_utt");
++	m_timeBase = av_q2d(stream->time_base);
++	resetEndpoint();
++}
+ 
+-	m_utteranceStarted = false;
+-	m_timeBase = av_q2d(stream->time_base);
++void SpeechRecognition::resetEndpoint()
++{
++	if (m_endpoint) ps_endpointer_free(m_endpoint);
++	m_endpoint = ps_endpointer_init(0, 0, PS_VAD_LOOSE, ps_config_int(m_config, "samprate"), 0);
++	if (!m_endpoint)
++		throw EXCEPTION("can't initialize speech detector")
++			.module("SpeechRecognition", "ps_endpointer_init");
++	m_origin = -1;
++	m_pending.clear();
++	m_pending.reserve(ps_endpointer_frame_size(m_endpoint));
+ }
+ 
+ void SpeechRecognition::stop()
+ {
+ 	if (m_ps)
+ 	{
+-		if (ps_end_utt(m_ps))
+-			throw EXCEPTION("can't stop speech recognition")
+-				.module("SpeechRecognition", "ps_end_utt");
++		flush();
++		ps_free(m_ps);
++		m_ps = nullptr;
++	}
++}
+ 
+-		if (m_utteranceStarted)
+-		{
+-			parseUtterance();
+-			m_utteranceStarted = false;
+-		}
+-
+-		ps_free(m_ps);
+-		m_ps = NULL;
++void SpeechRecognition::process(const int16_t *samples, size_t count)
++{
++	if (samples && !m_utteranceStarted)
++	{
++		if (ps_start_utt(m_ps) < 0)
++			throw EXCEPTION("can't start utterance").module("SpeechRecognition", "ps_start_utt");
++		m_utteranceStarted = true;
++		m_deltaTime = m_origin + ps_endpointer_speech_start(m_endpoint);
++	}
++	if (samples && ps_process_raw(m_ps, samples, count, 0, 0) < 0)
++		throw EXCEPTION("speech recognition error").module("SpeechRecognition", "ps_process_raw");
++	if (m_utteranceStarted && !ps_endpointer_in_speech(m_endpoint))
++	{
++		if (ps_end_utt(m_ps) < 0)
++			throw EXCEPTION("can't end utterance").module("SpeechRecognition", "ps_end_utt");
++		m_utteranceStarted = false;
++		parseUtterance();
+ 	}
+ }
+ 
+ void SpeechRecognition::feed(const AVFrame *frame)
+ {
+-	if (m_deltaTime < 0.0)
+-		m_deltaTime = m_timeBase * frame->pts;
+-
+-	const int16 *data = (const int16*) frame->data[0];
+-	size_t size = frame->nb_samples;
+-
+-	int no = ps_process_raw(m_ps, data, size, FALSE, FALSE);
+-	if (no < 0)
+-		throw EXCEPTION("speech recognition error")
+-			.module("SpeechRecognition", "ps_process_raw");
+-
+-	uint8 inSpeech = ps_get_in_speech(m_ps);
+-	if (inSpeech && !m_utteranceStarted)
++	if (m_origin < 0)
++		m_origin = m_timeBase * frame->pts;
++	const auto *data = reinterpret_cast<const int16_t *>(frame->data[0]);
++	const size_t block = ps_endpointer_frame_size(m_endpoint);
++	size_t remaining = frame->nb_samples;
++	while (remaining)
+ 	{
+-		m_utteranceStarted = true;
+-	}
+-	if (!inSpeech && m_utteranceStarted)
+-	{
+-		if (ps_end_utt(m_ps))
+-			throw EXCEPTION("can't end utterance")
+-				.module("SpeechRecognition", "ps_end_utt");
+-
+-		parseUtterance();
+-
+-		if (ps_start_utt(m_ps))
+-			throw EXCEPTION("can't start utterance")
+-				.module("SpeechRecognition", "ps_start_utt");
+-
+-		m_utteranceStarted = false;
++		const auto n = min(remaining, block - m_pending.size());
++		m_pending.insert(m_pending.end(), data, data + n);
++		data += n;
++		remaining -= n;
++		if (m_pending.size() == block)
++		{
++			process(ps_endpointer_process(m_endpoint, m_pending.data()), block);
++			m_pending.clear();
++		}
+ 	}
+ }
+ 
+ void SpeechRecognition::flush()
+ {
++	if (!m_endpoint || !m_ps) return;
++	size_t count = 0;
++	auto samples = ps_endpointer_end_stream(m_endpoint, m_pending.data(), m_pending.size(), &count);
++	process(samples, count);
++	m_pending.clear();
+ }
+ 
+ void SpeechRecognition::discontinuity()
+ {
+-	if (ps_end_utt(m_ps))
+-		throw EXCEPTION("can't stop speech recognition")
+-			.module("SpeechRecognition", "ps_end_utt");
+-
+-	if (m_utteranceStarted)
+-		parseUtterance();
+-
+-	m_deltaTime = -1.0;
+-	if (ps_start_stream(m_ps))
+-	{
+-		throw EXCEPTION("can't reset speech recognition engine")
+-			.module("SpeechRecognition", "sphinx", "ps_start_stream");
+-	}
+-
+-	if (ps_start_utt(m_ps))
+-		throw EXCEPTION("can't start speech recognition")
+-			.module("SpeechRecognition", "ps_start_utt");
+-
+-	m_utteranceStarted = false;
++	flush();
++	resetEndpoint();
+ }
+ 
+ void SpeechRecognition::parseUtterance()

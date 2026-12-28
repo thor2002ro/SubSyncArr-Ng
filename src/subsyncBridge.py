@@ -3,6 +3,8 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -10,87 +12,254 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 
-WHISPER_MODEL = (
-    'ggml-tiny-q5_1.bin',
-    'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny-q5_1.bin',
-    '818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7',
-)
-VOSK_MODEL = (
-    'vosk-model-small-en-us-0.15',
-    'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip',
-    '30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498',
-)
+WHISPER = json.loads(Path(__file__).with_name('whisperModels.json').read_text(encoding='utf8'))
+VOSK = json.loads(Path(__file__).with_name('voskModels.json').read_text(encoding='utf8'))
 
 
-def pending_models(engine, languages):
+def whisper_spec(lang):
     from subsync import config
 
     speech_dir = Path(config.assetdir) / 'speech'
-    for lang in sorted(languages, key=lambda code: code or ''):
-        descriptor = speech_dir / f'{lang}.{engine}.speech' if lang else None
-        if descriptor is not None and descriptor.exists():
-            continue
-        if engine == 'whisper':
-            spec = WHISPER_MODEL
-        elif engine == 'vosk' and lang == 'eng':
-            spec = VOSK_MODEL
-        else:
-            continue
-        target = speech_dir / spec[0]
-        if descriptor is not None or not target.is_file():
-            yield engine, target, descriptor, spec[1], spec[2]
+    selected = os.environ.get('SUBSYNC_WHISPER_MODEL')
+    if not selected and lang:
+        descriptor = speech_dir / f'{lang}.whisper.speech'
+        # Earlier releases generated this exact Tiny descriptor for every language.
+        if descriptor.is_file() and json.loads(descriptor.read_text(encoding='utf8')) != {
+                'whisper': {'model': './ggml-tiny-q5_1.bin'}}:
+            return None
+    name = selected or WHISPER['default']
+    if name not in WHISPER['models']:
+        raise ValueError(f'Unsupported SUBSYNC_WHISPER_MODEL: {name}')
+    target = speech_dir / 'whisper' / f'ggml-{name}.bin'
+    url = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/{WHISPER['revision']}/{target.name}"
+    return target, url, WHISPER['models'][name]['sha256']
 
 
-def install_model(engine, target, descriptor, url, checksum):
-    if descriptor is not None and descriptor.exists():
-        return
+def load_whisper(lang, load_custom):
+    from subsync.data import languages
 
+    spec = whisper_spec(lang)
+    if not spec:
+        return load_custom(lang)
+    target = spec[0]
+    info = languages.get(code3=lang)
+    print(f'Whisper model: {target.name}', file=sys.stderr, flush=True)
+    return {'engine': 'whisper', 'sampleformat': 'FLT', 'samplerate': '16000',
+            'whisper': {'model': str(target), 'language': info.code2 if info and info.code2 else 'auto'}}
+
+
+def prepare_whisper(lock_path, languages):
+    from subsync import config
+
+    # Immutable model files are published by rename. Only installers need this
+    # lock, so another worker can keep reading its model throughout a download.
+    with Path(str(lock_path) + '.whisper').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        directory = Path(config.assetdir) / 'speech' / 'whisper'
+        # SIGTERM and SIGKILL bypass TemporaryDirectory cleanup. Only reclaim
+        # our known scratch files, never a descriptor or an unrelated directory.
+        for scratch in directory.glob('.model-????????'):
+            if scratch.is_symlink() or not scratch.is_dir():
+                continue
+            for name in ('download', 'verified'):
+                (scratch / name).unlink(missing_ok=True)
+            if not any(scratch.iterdir()):
+                scratch.rmdir()
+
+        for lang in languages:
+            spec = whisper_spec(lang)
+            if spec:
+                target, url, checksum = spec
+                install_whisper(target, url, checksum)
+                return target.stem.removeprefix('ggml-')
+        if languages:
+            lang = next(iter(languages))
+            descriptor = directory.parent / f'{lang}.whisper.speech'
+            metadata = json.loads(descriptor.read_text(encoding='utf8'))
+            model = metadata.get('whisper', {}).get('model') or metadata.get('dir') or descriptor.name
+            return 'custom/' + Path(model).name
+
+
+def download_model(url, archive, checksum):
     import requests
 
+    print(f'Downloading SubSync model {url.rsplit("/", 1)[-1]}', file=sys.stderr, flush=True)
+    digest = hashlib.sha256()
+    with requests.get(url, stream=True, timeout=(10, 30)) as response:
+        response.raise_for_status()
+        with archive.open('wb') as output:
+            for chunk in response.iter_content(1024 * 1024):
+                output.write(chunk)
+                digest.update(chunk)
+    if digest.hexdigest() != checksum:
+        raise RuntimeError(f'Checksum mismatch for {url}')
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def install_whisper(target, url, checksum):
+    if target.is_file() and file_digest(target) == checksum:
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.model-', dir=target.parent) as scratch:
-        scratch = Path(scratch)
-        available = (target / 'am' / 'final.mdl').is_file() if engine == 'vosk' else target.is_file()
-        if not available:
-            print(f'Downloading SubSync {engine} model {target.name}', file=sys.stderr, flush=True)
+        archive = Path(scratch) / 'download'
+        download_model(url, archive, checksum)
+        archive.rename(target)
+
+
+def vosk_spec(lang):
+    from subsync import config
+
+    speech_dir = Path(config.assetdir) / 'speech'
+    selected = os.environ.get('SUBSYNC_VOSK_MODEL') or 'auto'
+    if selected == 'auto':
+        descriptor = speech_dir / f'{lang}.vosk.speech'
+        if descriptor.is_file():
+            metadata = json.loads(descriptor.read_text(encoding='utf8'))
+            # Preserve custom descriptors but upgrade the old generated English default.
+            if lang != 'eng' or metadata != {'vosk': {'model': './vosk-model-small-en-us-0.15'}}:
+                model = metadata.get('vosk', {}).get('model') or metadata.get('dir') or descriptor.name
+                return 'custom/' + Path(model).name, None
+        selected = VOSK['defaults'].get(lang)
+        if not selected:
+            raise ValueError(f'No automatic Vosk model for {lang}. Supply speech/{lang}.vosk.speech')
+    model = VOSK['models'].get(selected)
+    if not model:
+        raise ValueError(f'Unsupported SUBSYNC_VOSK_MODEL: {selected}')
+    if model['language'] != lang:
+        raise ValueError(f'Vosk model {selected} does not match {lang} audio. Choose automatic selection.')
+    return selected, speech_dir / 'vosk' / f'vosk-model-{selected}'
+
+
+def vosk_manifest(directory, checksum):
+    files = {str(path.relative_to(directory)): file_digest(path)
+             for path in directory.rglob('*') if path.is_file() and path.name != '.verified.json'}
+    return {'archive': checksum, 'files': files}
+
+
+def vosk_file(target, path):
+    dest = target / path
+    if Path(path).is_absolute() or '..' in Path(path).parts or dest.resolve() != target.resolve() / path:
+        raise ValueError(f'Unexpected path in Vosk model: {path}')
+    return dest
+
+
+def vosk_manifest_digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def clean_vosk_installs(directory):
+    for scratch in directory.glob('.install-????????'):
+        if scratch.is_symlink() or not (scratch / '.vosk-install').is_file():
+            continue
+        # Older versions moved the entire live model here before publishing.
+        # The scratch name does not identify which model was interrupted.
+        if (scratch / 'old').exists() or (scratch / 'old').is_symlink():
+            recovered = directory / scratch.name.replace('.install-', '.recovered-')
+            scratch.rename(recovered)
+            print(f'Preserved interrupted Vosk installation at {recovered}', file=sys.stderr)
+        else:
+            shutil.rmtree(scratch)
+
+
+def publish_vosk(staged, target, files, managed):
+    if not target.exists():
+        staged.rename(target)
+        return
+    for path, digest in files.items():
+        dest = vosk_file(target, path)
+        if dest.exists() and (not dest.is_file() or (path not in managed and file_digest(dest) != digest)):
+            raise ValueError(f'Refusing to overwrite an unmanaged Vosk model file at {dest}')
+
+    # Copy only local additions. All verified model files come from the new archive.
+    def skip_managed(directory, names):
+        base = Path(directory).relative_to(target)
+        return [name for name in names if str(base / name) in files or str(base / name) == '.verified.json']
+
+    shutil.copytree(target, staged, dirs_exist_ok=True, symlinks=True, ignore=skip_managed)
+    # A single exchange leaves the live path complete even if the worker is killed.
+    # Refuse to fall back to a non-atomic copy on unsupported filesystems.
+    subprocess.run(['mv', '--exchange', '--no-copy', '-T', str(staged), str(target)], check=True)
+
+
+def prepare_vosk(lock_path, lang):
+    name, target = vosk_spec(lang)
+    if target is None:
+        return name
+    model = VOSK['models'][name]
+    checksum = model['sha256']
+    with Path(str(lock_path) + '.vosk').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        clean_vosk_installs(target.parent)
+        marker = target / '.verified.json'
+        layouts = ('am/final.mdl', 'final.mdl')
+        if target.is_symlink() or marker.is_symlink():
+            raise ValueError(f'Refusing to overwrite an unmanaged Vosk model at {target}')
+        try:
+            saved = json.loads(marker.read_text(encoding='utf8'))
+        except (FileNotFoundError, ValueError):
+            saved = None
+        managed = saved.get('files') if isinstance(saved, dict) and saved.get('archive') == checksum else None
+        if not isinstance(managed, dict) or vosk_manifest_digest(managed) != model['manifestSha256']:
+            managed = {}
+        if target.exists() and not managed and not any((target / path).is_file() for path in layouts):
+            raise ValueError(f'Refusing to overwrite an unmanaged Vosk model at {target}')
+        if managed and all(
+                vosk_file(target, path).is_file() and file_digest(target / path) == digest
+                for path, digest in managed.items()):
+            return name
+        with TemporaryDirectory(prefix='.install-', dir=target.parent) as scratch:
+            scratch = Path(scratch)
+            (scratch / '.vosk-install').touch()
             archive = scratch / 'download'
-            digest = hashlib.sha256()
-            with requests.get(url, stream=True, timeout=(10, 30)) as response:
-                response.raise_for_status()
-                with archive.open('wb') as output:
-                    for chunk in response.iter_content(1024 * 1024):
-                        output.write(chunk)
-                        digest.update(chunk)
-            if digest.hexdigest() != checksum:
-                raise RuntimeError(f'Checksum mismatch for {target.name}')
-            if engine == 'vosk':
-                with ZipFile(archive) as package:
-                    package.extractall(scratch)
-                archive = scratch / target.name
-            archive.rename(target)
-        if descriptor is not None:
-            metadata = scratch / 'descriptor.json'
-            metadata.write_text(json.dumps({engine: {'model': f'./{target.name}'}}), encoding='utf8')
-            metadata.rename(descriptor)
+            download_model(f'https://alphacephei.com/vosk/models/{target.name}.zip', archive, checksum)
+            with ZipFile(archive) as package:
+                package.extractall(scratch / 'unpacked')
+            roots = [root for root in (scratch / 'unpacked').iterdir()
+                     if any((root / path).is_file() and (root / path).stat().st_size for path in layouts)]
+            if len(roots) != 1:
+                raise ValueError(f'Invalid Vosk model archive: {name}')
+            staged = roots[0]
+            manifest = vosk_manifest(staged, checksum)
+            if vosk_manifest_digest(manifest['files']) != model['manifestSha256']:
+                raise ValueError(f'Unexpected Vosk model contents: {name}')
+            (staged / marker.name).write_text(json.dumps(manifest), encoding='utf8')
+            publish_vosk(staged, target, manifest['files'], managed)
+    return name
+
+
+def load_vosk(lang, load_custom):
+    name, target = vosk_spec(lang)
+    if target is None:
+        return load_custom(lang)
+    print(f'Vosk model: {name}', file=sys.stderr, flush=True)
+    return {'engine': 'vosk', 'vosk': {'model': str(target)}}
 
 
 def prepare_startup_models(lock_path):
-    from subsync.data import languages
-
     engine = os.environ.get('SUBSYNC_SPEECH_ENGINE')
     enabled = {name.strip() for name in os.environ.get('INCLUDE_ENGINES', '').split(',')} - {''}
     if engine not in ('vosk', 'whisper') or (enabled and 'subsync' not in enabled):
         return 0
     configured_lang = os.environ.get('SUBSYNC_REF_LANG', '').strip().lower()
-    lang = languages.get(code=configured_lang).code3 if configured_lang else None
-    if engine == 'vosk' and not configured_lang:
-        lang = 'eng'
-    with Path(str(lock_path) + '.install').open('a') as install_lock:
-        fcntl.flock(install_lock, fcntl.LOCK_EX)
-        with lock_path.open('a') as cache_lock:
-            fcntl.flock(cache_lock, fcntl.LOCK_EX)
-            for model in pending_models(engine, {lang}):
-                install_model(*model)
+    codes = json.loads(Path(__file__).with_name('subsyncLanguageCodes.json').read_text(encoding='utf8'))
+    lang = next((row.split()[0] for row in codes if configured_lang in row.split()), None)
+    if configured_lang and not lang:
+        raise ValueError(f'Unsupported SUBSYNC_REF_LANG: {configured_lang}')
+    if engine == 'whisper':
+        prepare_whisper(lock_path, {lang})
+        return 0
+    if not lang:
+        selected = os.environ.get('SUBSYNC_VOSK_MODEL')
+        lang = VOSK['models'].get(selected, {}).get('language', 'eng')
+    prepare_vosk(lock_path, lang)
     return 0
 
 
@@ -113,7 +282,9 @@ def report_startup():
             'SUBSYNC_REF_LANG': None,
             'SUBSYNC_REF_STREAM': None,
             'SUBSYNC_SUB_LANG': None,
+            'SUBSYNC_VOSK_MODEL': 'auto',
             'SUBSYNC_WHISPER_GPU': '0',
+            'SUBSYNC_WHISPER_MODEL': WHISPER['default'],
             'GGML_VK_VISIBLE_DEVICES': None,
             'AUTOSUBSYNC_PARALLELISM': None,
             'AUTOSUBSYNC_MAX_SHIFT_SECS': None,
@@ -218,6 +389,10 @@ def main():
         args = args[1:]
     lock_path = Path(args[0])
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if len(args) > 2 and args[1] in ('--whisper-model', '--vosk-model'):
+        key = 'SUBSYNC_WHISPER_MODEL' if args[1] == '--whisper-model' else 'SUBSYNC_VOSK_MODEL'
+        os.environ[key] = args[2]
+        del args[1:3]
     if startup:
         try:
             return prepare_startup_models(lock_path)
@@ -234,6 +409,14 @@ def main():
         from subsync.assets.mgr import AssetManager
         from subsync.settings import settings
         from subsync.__main__ import subsync
+        from subsync.synchro import speech
+
+        # Each worker selects its own model without rewriting shared language descriptors.
+        load_custom = speech.loadWhisperModel
+        speech.loadWhisperModel = lambda lang: load_whisper(lang, load_custom)
+
+        load_custom_vosk = speech.loadVoskModel
+        speech.loadVoskModel = lambda lang: load_vosk(lang, load_custom_vosk)
 
         download_assets = cli.AssetsDownloader.run
         remove_local_data = Asset._removeLocalData
@@ -275,9 +458,7 @@ def main():
 
         def ensure_assets(self, tasks):
             nonlocal exclusive, cache_generation
-            engine = settings().get('speechEngine')
-            languages = {task.ref.lang for task in tasks if task.ref and task.ref.type == 'audio'}
-            if not list(pending_models(engine, languages)) and not assetManager().getAssetsForTasks(tasks).notInstalled():
+            if not assetManager().getAssetsForTasks(tasks).notInstalled():
                 return True
 
             # Queue installers without holding a read lock. Once the first
@@ -288,8 +469,7 @@ def main():
                 fcntl.flock(install_lock, fcntl.LOCK_EX)
                 fcntl.flock(cache_lock, fcntl.LOCK_SH)
                 AssetManager._instance = None
-                models = list(pending_models(engine, languages))
-                if not models and not assetManager().getAssetsForTasks(tasks).notInstalled():
+                if not assetManager().getAssetsForTasks(tasks).notInstalled():
                     return True
 
                 # Only this installer can request write access. Active readers
@@ -297,8 +477,6 @@ def main():
                 fcntl.flock(cache_lock, fcntl.LOCK_EX)
                 exclusive = True
                 try:
-                    for model in models:
-                        install_model(*model)
                     if (assetManager().getAssetsForTasks(tasks).notInstalled()
                             and not download_assets(self, tasks)):
                         return False
@@ -315,6 +493,14 @@ def main():
                     cache_generation += 1
 
         def prepare_and_notify(self, tasks):
+            model = None
+            engine = settings().get('speechEngine')
+            languages = {task.ref.lang for task in tasks if task.ref and task.ref.type == 'audio'}
+            if engine == 'whisper':
+                model = prepare_whisper(lock_path, languages)
+            elif engine == 'vosk':
+                for lang in languages:
+                    model = prepare_vosk(lock_path, lang)
             while True:
                 generation = cache_generation
                 if not ensure_assets(self, tasks):
@@ -326,7 +512,7 @@ def main():
                 # and require one successful pass without lock conversion.
                 AssetManager._instance = None
             if notify_ready:
-                os.write(3, b'ready\n')
+                os.write(3, ('ready ' + (model or '') + '\n').encode())
             return True
 
         cli.AssetsDownloader.run = prepare_and_notify

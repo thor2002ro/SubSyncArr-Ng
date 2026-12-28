@@ -1082,12 +1082,34 @@ class SubsyncarrPlusClient {
           const translation = type === 'translationLanguage' || type === 'translationProvider';
           const label = document.createElement('label');
           const control = document.createElement(
-            type === 'boolean' || type === 'speech' || translation ? 'select' : 'input',
+            type === 'boolean' || type === 'speech' || type === 'whisperModel' || type === 'voskModel' || translation
+              ? 'select'
+              : 'input',
           );
           control.name = name;
           control.dataset.type = type;
           if (control.tagName === 'SELECT') {
-            if (type === 'translationLanguage') {
+            if (type === 'voskModel') {
+              control.add(new Option('Configured default (' + data.defaultVoskModel + ')', ''));
+              control.add(new Option('Automatic by audio language', 'auto'));
+              for (const model of data.voskModels) {
+                control.add(
+                  new Option(
+                    model.language.toUpperCase() +
+                      ' · ' +
+                      model.name +
+                      ' · ' +
+                      Math.ceil(model.size / 1048576) +
+                      ' MiB',
+                    model.name,
+                  ),
+                );
+              }
+            } else if (type === 'whisperModel') {
+              control.add(new Option('Configured default (' + data.defaultWhisperModel + ')', ''));
+              for (const { name: model, size } of data.whisperModels)
+                control.add(new Option(model + ' · ' + Math.ceil(size / 1048576) + ' MiB', model));
+            } else if (type === 'translationLanguage') {
               control.add(new Option('Off', ''));
               const names = new Intl.DisplayNames(['en'], { type: 'language' });
               const choices = data.translationLanguages.map((code) => [names.of(code), code]);

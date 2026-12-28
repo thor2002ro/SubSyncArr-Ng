@@ -1,12 +1,28 @@
-#!/bin/bash
+#!/bin/sh
+set -e
 
 # Adjust node user UID/GID at runtime if PUID/PGID are set
-PUID=${PUID:-1000}
-PGID=${PGID:-1000}
+validate_id() {
+  case "$2" in
+    ''|*[!0-9]*|0?*) ;;
+    *) if [ "${#2}" -le 10 ] && [ "$2" -le 4294967294 ]; then return 0; fi ;;
+  esac
+  echo "Invalid $1. Expected a decimal ID between 0 and 4294967294." >&2
+  exit 1
+}
+
+PUID=${PUID-1000}
+PGID=${PGID-1000}
+validate_id PUID "$PUID"
+validate_id PGID "$PGID"
 
 if [ "$(id -u node)" != "$PUID" ] || [ "$(id -g node)" != "$PGID" ]; then
   groupmod -o -g "$PGID" node
   usermod -o -u "$PUID" node
+  if [ "$(id -u node)" != "$PUID" ] || [ "$(id -g node)" != "$PGID" ]; then
+    echo "Could not apply PUID and PGID to node" >&2
+    exit 1
+  fi
   chown -R node:node /home/node
 fi
 
@@ -25,9 +41,24 @@ if [ "${SUBSYNC_WHISPER_GPU:-0}" = 1 ]; then
   done
 fi
 
-# Always fix ownership on /app/data — it's a mounted volume with unpredictable ownership
-mkdir -p /app/data/subsync
-chown -R node:node /app/data
+# Some writable network mounts do not allow ownership changes.
+if ! chown -R node:node /app/data 2>/dev/null; then
+  echo "Could not change data ownership. Checking access as node." >&2
+  gosu node sh -ec '
+    db=${DB_PATH:-/app/data/subsyncarr-plus.db}
+    logs=$(dirname "$db")/logs
+    mkdir -p /app/data/subsync "$logs"
+    for dir in /app/data /app/data/subsync "$(dirname "$db")" "$logs"; do
+      probe=$(mktemp "$dir/.write-test.XXXXXXXX")
+      rm "$probe"
+    done
+    for file in "$db" "$db-wal" "$db-shm"; do
+      if [ -e "$file" ]; then test -f "$file" && test -r "$file" && test -w "$file" || exit 1; fi
+    done
+  ' || { echo "Application user cannot write required data or database files" >&2; exit 1; }
+else
+  gosu node mkdir -p /app/data/subsync
+fi
 
 gosu node timeout 8 /opt/subsync/bin/python /app/dist/subsyncBridge.py --startup-report 2>/dev/null ||
   echo "Startup diagnostic could not complete" >&2

@@ -1,3 +1,5 @@
+import voskCatalog from './voskModels.json';
+import whisperCatalog from './whisperModels.json';
 import { AsyncLocalStorage } from 'async_hooks';
 import { DEFAULT_ENGINES, getEnabledEngines } from './config';
 import { getSubsyncLanguage } from './subsyncLanguages';
@@ -37,6 +39,22 @@ export function translationProviders(): string[] {
   return process.env.DEEPL_AUTH_KEY?.trim() ? ['google', 'deepl'] : ['google'];
 }
 
+export const voskModels = Object.entries(voskCatalog.models).map(([name, { language, size }]) => ({
+  name,
+  language,
+  size,
+}));
+export function defaultVoskModel() {
+  return process.env.SUBSYNC_VOSK_MODEL || 'auto';
+}
+export const whisperModels = Object.entries(whisperCatalog.models).map(([name, model]) => ({ name, size: model.size }));
+export function speechBackend(value: Tuning['speechEngine']) {
+  return String(value ?? (process.env.SUBSYNC_SPEECH_ENGINE || 'sphinx'));
+}
+export function defaultWhisperModel() {
+  return process.env.SUBSYNC_WHISPER_MODEL || whisperCatalog.default;
+}
+
 export const RUN_FIELDS = {
   general: [
     ['retry', 'Retry engines paused after failures', 'boolean'],
@@ -66,6 +84,8 @@ export const RUN_FIELDS = {
     ['refLanguage', 'Reference language', 'language'],
     ['subtitleLanguage', 'Subtitle language', 'language'],
     ['speechEngine', 'Speech engine', 'speech'],
+    ['voskModel', 'Vosk model (Vosk only)', 'voskModel'],
+    ['whisperModel', 'Whisper model (Whisper only)', 'whisperModel'],
     ['translateTo', 'Translate to', 'translationLanguage'],
     ['translateProvider', 'Translation provider', 'translationProvider'],
   ],
@@ -97,6 +117,13 @@ export function enginesForRun(run: RunSettings) {
 
 export function attemptSettings(run: RunSettings, step: Attempt): Tuning {
   const values = { ...run, ...step.settings };
+  if (step.engine === 'subsync') {
+    values.speechEngine = speechBackend(values.speechEngine);
+    if (values.speechEngine === 'whisper') values.whisperModel ??= defaultWhisperModel();
+    else delete values.whisperModel;
+    if (values.speechEngine === 'vosk') values.voskModel ??= defaultVoskModel();
+    else delete values.voskModel;
+  }
   return Object.fromEntries(
     ATTEMPT_FIELDS[step.engine]
       .filter((key) => values[key as Field] !== undefined)
@@ -168,6 +195,8 @@ export function parseRunSettings(input: unknown): RunSettings {
     const [name, title, type, min, max] = field;
     if (
       (type === 'boolean' && typeof value === 'boolean') ||
+      (type === 'voskModel' && (value === 'auto' || voskModels.some((model) => model.name === value))) ||
+      (type === 'whisperModel' && typeof value === 'string' && whisperModels.some((model) => model.name === value)) ||
       (type === 'speech' && ['sphinx', 'vosk', 'whisper'].includes(value)) ||
       (type === 'translationLanguage' && typeof value === 'string' && TRANSLATION_LANGUAGES.includes(value)) ||
       (type === 'translationProvider' && typeof value === 'string' && translationProviders().includes(value)) ||

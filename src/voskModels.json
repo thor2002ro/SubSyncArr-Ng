@@ -1,0 +1,169 @@
+{
+  "defaults": {
+    "eng": "en-us-0.22-lgraph",
+    "ara": "small-ar-0.3",
+    "cat": "small-ca-0.4",
+    "chi": "small-cn-0.22",
+    "cze": "small-cs-0.4-rhasspy",
+    "ger": "small-de-0.15",
+    "spa": "small-es-0.42",
+    "per": "small-fa-0.42",
+    "fre": "small-fr-0.22",
+    "ita": "small-it-0.22",
+    "jpn": "small-ja-0.22",
+    "kor": "small-ko-0.22",
+    "dut": "small-nl-0.22",
+    "pol": "small-pl-0.22",
+    "por": "small-pt-0.3",
+    "rus": "small-ru-0.22",
+    "swe": "small-sv-rhasspy-0.15",
+    "tur": "small-tr-0.3",
+    "ukr": "small-uk-v3-small"
+  },
+  "models": {
+    "en-us-0.22": {
+      "language": "eng",
+      "size": 1913365522,
+      "sha256": "47f9a81ebb039dbb0bd319175c36ac393c0893b796c2b6303e64cf58c27b69f6",
+      "manifestSha256": "69b375ba820b715802a7be56df6c22a8c7be23d5aedd3604fd7fd236395716ec"
+    },
+    "en-us-0.22-lgraph": {
+      "language": "eng",
+      "size": 130557655,
+      "sha256": "d9838b4aaa82a75c4a17f5aca300eaca129aaab2a7cbf951bafbb500eb9c4334",
+      "manifestSha256": "4043ad51d46fae56fff06f3f41a3b564fd0e3f372d74dfe4a002439839587595"
+    },
+    "en-us-0.42-gigaspeech": {
+      "language": "eng",
+      "size": 2423807363,
+      "sha256": "d6755c99b0bc8fb3c56962690dc55e9792abd92550dda0b8899f17da55bf3f30",
+      "manifestSha256": "b93f91989c836e1f829b5930532e308709f237477ebc0c1d757247200edad832"
+    },
+    "small-en-us-0.15": {
+      "language": "eng",
+      "size": 41205931,
+      "sha256": "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498",
+      "manifestSha256": "bc3703aec91c7e7b64072e959034cf84f775bd8afebf0201e9fad4c2e7509e35"
+    },
+    "small-ar-0.3": {
+      "language": "ara",
+      "size": 104351896,
+      "sha256": "8696c91f39ec67a08c513845cfac26dbd4e81937be4fba25233e6c5435c18ca9",
+      "manifestSha256": "cfc5f876d9ff560e007234a142d01b7284c07a353348e9ed3b76b2f0ae7d0ed3"
+    },
+    "small-ca-0.4": {
+      "language": "cat",
+      "size": 43405881,
+      "sha256": "99f90bfff5c2b187c705ddbc20aaa2600eddc359466f404404f1db6029fba5d4",
+      "manifestSha256": "d837c558accfaccc95e9044123a46d34060b76be5234d4672e5889848f69c7c4"
+    },
+    "small-cn-0.22": {
+      "language": "chi",
+      "size": 43898754,
+      "sha256": "3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba",
+      "manifestSha256": "e3998a2924a56613ba497e397ed35d803f3963830d9c2fcd75e5ee22ab980b2d"
+    },
+    "small-cs-0.4-rhasspy": {
+      "language": "cze",
+      "size": 46088666,
+      "sha256": "287c3bbefc8ad67b4ab9636eecef3d62acc3719990777d03e226db5a7f19fbda",
+      "manifestSha256": "f7e8b368679308da1ce73b7c0e2f220e8c0a76207b53bfe3525e533f82bd02fe"
+    },
+    "small-de-0.15": {
+      "language": "ger",
+      "size": 46499967,
+      "sha256": "b7e53c90b1f0a38456f4cd62b366ecd58803cd97cd42b06438e2c131713d5e43",
+      "manifestSha256": "92605a443374d00efa9ca331d4fbab211a9bc47ca848f08789e36f4358f417bf"
+    },
+    "small-en-gb-0.15": {
+      "language": "eng",
+      "size": 42757500,
+      "sha256": "eab539cf040c1dc907c9f10102cadd3011f17eb24c1c5f74b0460cc3e7e2804a",
+      "manifestSha256": "938f938ad894a7d534f0f7357eadc1244b852c5e337d5c674f03773a99ae7f19"
+    },
+    "small-en-in-0.4": {
+      "language": "eng",
+      "size": 37573330,
+      "sha256": "20663dcac4d5cb783a579c54d98339344a688e4ec6e1b4a4b059fd1235454cc7",
+      "manifestSha256": "34e06c1cdd0aff0bf7d309e7887395f24c7ff0c7490b61f91efd36d91ca0a5eb"
+    },
+    "small-es-0.42": {
+      "language": "spa",
+      "size": 39817833,
+      "sha256": "09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f",
+      "manifestSha256": "0f80f69da67bebefefb380bba8c49525c029822a132a7638954764be258a4891"
+    },
+    "small-fa-0.42": {
+      "language": "per",
+      "size": 53431220,
+      "sha256": "977cb5faa538f3a835ccfd35f5f6d8284b5c450b89c700b9bd4736b66536ad46",
+      "manifestSha256": "f81137b9b25c7583a6641815d1272165162c1923119184780e1364b1cabe7db0"
+    },
+    "small-fr-0.22": {
+      "language": "fre",
+      "size": 42233323,
+      "sha256": "cabf6180e177eb9b3a9a9d43a437bd5e549f3a7d09525e5d69a3fed787be12ad",
+      "manifestSha256": "9f6ece93fa8a0fde741b380406747870de6a87549e09c0b3208b131cc6bc336e"
+    },
+    "small-it-0.22": {
+      "language": "ita",
+      "size": 49665141,
+      "sha256": "9ec65e75861d1c6c2e457cccd932705340dcdf233f5b239f00733b4de0bf3267",
+      "manifestSha256": "1255ca5d137b656fd8fa30bfc1ea84e0b66bdc964e8f020e241a9174df956429"
+    },
+    "small-ja-0.22": {
+      "language": "jpn",
+      "size": 49704573,
+      "sha256": "efa092d280153a77615e9e0c7d7283e93e600de3d19d3bec686c57ef19d52eac",
+      "manifestSha256": "fb93861a9135a08abb12583d17ecf16fdebb8d06ae1310cebf1b8a2f9b273805"
+    },
+    "small-ko-0.22": {
+      "language": "kor",
+      "size": 86914329,
+      "sha256": "eea36124087fed26c59996a4761519458e3bd185e8ea9d9865ad8760c4a1d989",
+      "manifestSha256": "50fc5008dc8ec4e118a030e9132c6ebaaa9554271c8e9c31d637e88a676cc11b"
+    },
+    "small-nl-0.22": {
+      "language": "dut",
+      "size": 40441176,
+      "sha256": "039811c3b829de64e4f123a9f684a53784005b212a346ac0b899dc7efce2ed0a",
+      "manifestSha256": "01072680770034e64765a1275780da57f443244ba3653b4bbceae34799479d32"
+    },
+    "small-pl-0.22": {
+      "language": "pol",
+      "size": 52979372,
+      "sha256": "c4cd16498ea544f446f9e9a55cbd602b71cfe5a2b6f2b0834d81e1b6fce15f0d",
+      "manifestSha256": "e8f3015d200ee68bc14cae25035cdb5a1b083d2bc4022e9a02fa3bbbd638ad6d"
+    },
+    "small-pt-0.3": {
+      "language": "por",
+      "size": 32453112,
+      "sha256": "6e1ce909032e1afa7a88e68a3d628ecafff302bdf195befab308826c395e93b7",
+      "manifestSha256": "b8b16226938cf5ead5b2b106b4081183379bb7a059eb740411bda799f2a58756"
+    },
+    "small-ru-0.22": {
+      "language": "rus",
+      "size": 46236750,
+      "sha256": "961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4",
+      "manifestSha256": "30ff51459d0d48c54e9016777c6b4cc2276bd9bfa08f48adf6e2cfca9acf07c1"
+    },
+    "small-sv-rhasspy-0.15": {
+      "language": "swe",
+      "size": 303504931,
+      "sha256": "5b54f2ca8cacf9766588d05f6c8ca7e8921f054f050726e29d3516e78aefe054",
+      "manifestSha256": "624b09ac3ce05470795940a55fce4749ecee42be19121bfb82e5bd5bd49e76b7"
+    },
+    "small-tr-0.3": {
+      "language": "tur",
+      "size": 36855784,
+      "sha256": "8c8d07cec1bce31add14967c16891c84152cdf76d391e33c08278119b9ea96e5",
+      "manifestSha256": "3887d067e70dcc0a1f426d842e86930f67bc884a192c640a5c5bf7837098c230"
+    },
+    "small-uk-v3-small": {
+      "language": "ukr",
+      "size": 143914407,
+      "sha256": "ee05b6a8c796c53c61cd1c821d38e897e5bd67b4d691d8797ec8f9e5100d4247",
+      "manifestSha256": "dfc3b00076176f8f2a8e439acf683703553a39208c0f7faf1bc73827276b43fc"
+    }
+  }
+}

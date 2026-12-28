@@ -465,7 +465,19 @@ export class ProcessingEngine extends EventEmitter {
                   destination && this.replaceOriginalSubtitle
                     ? { source: await getSrtFingerprint(), video: await getVideoFingerprint() }
                     : null;
-                const result = await generateSubsyncSubtitles(srtPath, videoPath, onEngineLog, history, replacement);
+                const result = await generateSubsyncSubtitles(
+                  srtPath,
+                  videoPath,
+                  onEngineLog,
+                  history,
+                  replacement,
+                  (name) => {
+                    if (attempt) {
+                      if (attempt.settings.speechEngine === 'vosk') attempt.settings.voskModel = name;
+                      else if (attempt.settings.speechEngine === 'whisper') attempt.settings.whisperModel = name;
+                    }
+                  },
+                );
                 if (destination && result.translation?.success && replacement) {
                   resumeReplacement = !!history.getTranslation(destination)?.pending;
                 }

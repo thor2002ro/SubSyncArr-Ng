@@ -75,7 +75,7 @@ No single subtitle synchronization algorithm works perfectly for every scenario 
 - **Language compatibility**: Common ISO aliases are normalized to upstream's model keys (`ron` → `rum`, `deu` → `ger`, `fra` → `fre`). Explicit unsupported language overrides fail clearly. The fork's language table and available assets limit support; selecting a speech backend does not add missing language entries.
 - **Audio selection**: SubSync prefers an audio stream matching the subtitle language when probing metadata and otherwise uses the first audio stream. `SUBSYNC_REF_STREAM` selects an explicit **1-based absolute container stream number**, counting video and other streams too. Without `SUBSYNC_REF_LANG`, ffprobe reads that stream's language and normalizes it to the upstream model key. Missing or unsupported metadata fails with instructions to set `SUBSYNC_REF_LANG`. This override sets the language of the selected stream; it does not choose a different audio track.
 - **PocketSphinx models and dictionaries**: Downloaded automatically on first use. The Docker build copies the local configuration template from `assets/subsync/config.py.template`, based on the pinned SubSync source with its asset URL changed to the original project's catalog because the fork's URL returns 404. Its license is included in `assets/subsync/LICENSE.txt`. Internet access is needed for uncached assets; missing languages/models/dictionaries fail with engine logs. Docker persists this cache at `/app/data/subsync`, covered by the existing `/app/data` volume. Allow time for downloads within `SYNC_ENGINE_TIMEOUT_MS`.
-- **Concurrency and timeout**: `MAX_CONCURRENT_SYNC_TASKS` controls concurrent subtitle files for SubSync too; `SUBSYNC_JOBS=1` separately limits each process's internal decoder workers. The app waits for each starting process to confirm its assets are ready before launching another SubSync process. If a model or dictionary is missing, further launches wait for its download to finish; alignment then runs concurrently under a shared cache read lock. Installation uses an exclusive lock, waiting for active readers to finish. Cached assets are reused without checking for updates on each invocation. The engine timeout includes startup queueing, metadata probing and lock waiting. A timeout releases the lock automatically.
+- **Concurrency and timeout**: `MAX_CONCURRENT_SYNC_TASKS` controls concurrent subtitle files for SubSync too; `SUBSYNC_JOBS=1` separately limits each process's internal decoder workers. The app waits for each starting process to confirm its assets are ready before launching another SubSync process. If a model or dictionary is missing, further launches wait for its download to finish; alignment then runs concurrently under a shared cache read lock. Whisper model installation uses a separate lock so it can proceed during active alignments. Other missing assets require exclusive access to the shared cache. The engine timeout includes startup queueing, metadata probing and lock waiting. A timeout releases the lock automatically.
 - **Speech backend**: The Docker image bundles PocketSphinx (`sphinx`), Vosk, and Whisper. PocketSphinx remains the default. Vosk and Whisper use local models. [Speech model and GPU setup](#vosk-and-whisper-models).
 
 Example for Romanian subtitles with English audio:
@@ -87,16 +87,13 @@ environment:
   - SUBSYNC_REF_LANG=eng
 ```
 
-For a non-Docker installation, build the pinned fork from source with its FFmpeg
-and PocketSphinx development dependencies (`libavdevice-dev`, `libavformat-dev`,
-`libavfilter-dev`, `libavcodec-dev`, `libswresample-dev`, `libswscale-dev`,
-`libavutil-dev`, `libpocketsphinx-dev`, `libsphinxbase-dev`, `python3-dev`,
-`pkg-config`, and a C++ compiler on Debian Trixie). Also install `ffmpeg` for
-the ffprobe runtime command. Apply `assets/subsync/ffmpeg-9.patch` to the pinned
-SubSync checkout before building with FFmpeg 9 or GCC 14. Install SubSync in a
-Python venv and set `SUBSYNC_PYTHON` to that venv's Python interpreter. The Dockerfile
-contains the pinned build recipe. Check `subsync --cli --help` before enabling it;
-installing an unrelated package named `subsync` will not provide this engine.
+For a non-Docker installation, build the pinned fork with FFmpeg development
+headers, PocketSphinx 5.1.1, Python development headers, pkg-config and a C++ compiler.
+Install FFmpeg and ffprobe for runtime use. Apply the patches in `assets/subsync/`
+as shown in the Dockerfile. The PocketSphinx 5 patch replaces the old SphinxBase
+API with the built-in endpointer. Legacy silence and VAD tuning keys are ignored.
+Install SubSync in a Python venv and set `SUBSYNC_PYTHON` to that venv's Python
+interpreter. Check `subsync --cli --help` before enabling it.
 
 ---
 
@@ -158,11 +155,12 @@ build argument with a full upstream commit SHA to update an engine.
 Autosubsync omits its pretrained model from Git. Its code is built from the Git
 checkout with the upstream release's checksum-verified JSON model bundled as
 data; model provenance and license are in `assets/autosubsync/`. Python/Rust
-dependencies come from their package registries. The Debian Trixie container
-uses Node.js 26 LTS and a checksum-pinned prebuilt FFmpeg 9.0 package from
-[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59)
-for amd64 and arm64. FFmpeg, ffprobe, and SubSync use the same shared libraries.
-PocketSphinx comes from Debian.
+dependencies come from their package registries. All Docker stages use Alpine 3.24 with musl.
+Node.js 26 and FFmpeg 8.1 come from Alpine. FFmpeg, ffprobe and SubSync use the
+same shared libraries. The image builds [PocketSphinx 5.1.1](https://github.com/cmusphinx/pocketsphinx/releases/tag/v5.1.1),
+Vosk 0.3.50 and whisper.cpp 1.8.4 from checksum-pinned sources. The first build
+compiles Kaldi and Vulkan shaders and can take several minutes. Set
+`--build-arg VOSK_BUILD_JOBS=2` to reduce compiler memory use on smaller hosts.
 
 ### Using Docker Compose
 
@@ -301,7 +299,9 @@ when that copy has been consumed by replacement or an external tool.
 
 | Variable                | Default                              | Description                                                                                                                                                                                                           |
 | :---------------------- | :----------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SUBSYNC_VOSK_MODEL` | `auto` | Choose by reference audio language or use a [Vosk catalog key](src/voskModels.json). |
 | `SUBSYNC_SPEECH_ENGINE` | `sphinx`                             | `sphinx`, `vosk`, or `whisper`. All three are bundled. Vosk and Whisper need local models.                                                          |
+| `SUBSYNC_WHISPER_MODEL` | `large-v3-turbo-q5_0` | Default Whisper model for scheduled runs and the WebUI on CPU and Vulkan. |
 | `SUBSYNC_WHISPER_GPU`  | `0`                                 | Set to `1` to let Whisper use Vulkan. The container needs access to a compatible GPU render node. |
 | `SUBSYNC_SUB_LANG`      | _(automatic)_                        | Subtitle language override. Otherwise inferred from the original filename, with upstream detection used when no tag is available. Accepts supported two-/three-letter aliases, e.g. `en`, `eng`, `ron`.               |
 | `SUBSYNC_REF_LANG`      | _(audio metadata)_                   | Audio language override. Set it when metadata is missing or unsupported. It describes the selected stream's language; use `SUBSYNC_REF_STREAM` to select a different stream.                                          |
@@ -309,7 +309,7 @@ when that copy has been consumed by replacement or an external tool.
 | `SUBSYNC_PYTHON`        | `/opt/subsync/bin/python`            | Interpreter containing the pinned SubSync fork. Runs the bundled bridge, which coordinates concurrent cache readers and missing-asset downloads. Set this to your SubSync venv's Python for a non-Docker install.     |
 | `SUBSYNC_JOBS`          | `1`                                  | Positive integer limiting internal decoder workers per process. File concurrency follows `MAX_CONCURRENT_SYNC_TASKS`.                                                                                                 |
 | `SUBSYNC_FFPROBE_PATH`  | `/usr/bin/ffprobe`                   | Direct metadata-probe executable. Its invocation bypasses the image's PATH wrapper so timeout handling reaches the probe process.                                                                                     |
-| `SUBSYNC_LOCK_PATH`     | `~/.config/subsync/.subsyncarr.lock` | Shared read lock during alignment; exclusive lock for missing-asset installation. All instances sharing the cache must use the same lock file. The image links `~/.config/subsync` to persistent `/app/data/subsync`. |
+| `SUBSYNC_LOCK_PATH`     | `~/.config/subsync/.subsyncarr.lock` | Shared read lock during alignment. Whisper uses a separate `.whisper` lock next to this file. All instances sharing the cache must use the same lock file. The image links `~/.config/subsync` to persistent `/app/data/subsync`. |
 
 PocketSphinx models and translation dictionaries are downloaded on first use and
 reused from `/app/data/subsync`. Runs with every required asset cached skip update checks;
@@ -332,18 +332,65 @@ environment:
 
 If SubSync is enabled and `SUBSYNC_SPEECH_ENGINE` selects Whisper or Vosk, the
 container downloads the needed default model at startup and caches it on the
-data volume. Whisper uses a shared multilingual Tiny model. Vosk automatically
-downloads its small English model when `SUBSYNC_REF_LANG` is English or unset.
+data volume. Whisper defaults to multilingual **Large V3 Turbo Q5_0** on both CPU and GPU. Vosk 0.3.50 prepares **English LGraph** (125 MiB) when automatic selection is enabled and `SUBSYNC_REF_LANG` is English or unset.
 When a dashboard run selects a different backend, SubSync prepares its model on
-first use. Existing descriptors take precedence. If a download fails at startup,
+first use. If a download fails at startup,
 the WebUI still starts and a run can retry the download.
 
-For a custom model or a non-English Vosk model, place the files and JSON descriptors
+In **Run settings**, select **SubSync**, choose **Whisper** as the speech engine and pick a **Whisper model**.
+Retry attempts inherit the run settings unless overridden. For example, try `small` first and
+`large-v3-turbo-q5_0` next. Use force to reprocess an existing result with a different model.
+The selector shows the approximate download size. Available multilingual models include Tiny,
+Base, Small, Medium, Large V3 and Large V3 Turbo with the quantizations in [the catalog](src/whisperModels.json).
+
+For scheduled Whisper runs, set `SUBSYNC_SPEECH_ENGINE=whisper` and optionally
+`SUBSYNC_WHISPER_MODEL=small` (or any catalog key). GPU acceleration is independently
+controlled by `SUBSYNC_WHISPER_GPU`. The bridge verifies downloads against pinned SHA-256
+hashes before publishing them in `/app/data/subsync/assets/speech/whisper/`.
+Each Whisper sync checks the cached model against its SHA-256 hash before loading it.
+This adds a local read per attempt. Old verification markers are ignored. If a download
+is interrupted, the next Whisper preparation removes abandoned temporary downloads.
+Attempt history shows the effective speech engine and, for Whisper, the selected model.
+Allow about 548 MiB for the default and extra disk space for each additional model.
+CPU processing with Turbo can be slower than with Tiny.
+
+Model selection follows attempt, run, then environment overrides. With no override,
+custom language descriptors still take precedence over the built-in default. The exact
+legacy Tiny descriptor `{"whisper":{"model":"./ggml-tiny-q5_1.bin"}}` is ignored and left
+intact. Set `SUBSYNC_WHISPER_MODEL=tiny-q5_1` to keep using that model.
+
+In **Run settings**, select **SubSync** and **Vosk**. The **Vosk model** selector shows
+download sizes. Each retry can inherit the run setting, pick a specific model or return to
+automatic selection. History records the model reported by the worker.
+
+With `SUBSYNC_VOSK_MODEL=auto`, Vosk uses the reference audio language from the selected
+stream or the reference language override. The [catalog](src/voskModels.json) covers 19 languages.
+English defaults to `en-us-0.22-lgraph`. Choose `small-en-us-0.15` for the previous English
+default. Automatic selection ignores the exact old generated descriptor pointing to
+`./vosk-model-small-en-us-0.15` and leaves it on disk. Other custom descriptors take priority
+in automatic mode. A mismatched explicit model fails that attempt. Languages outside the
+catalog require a custom descriptor or a different speech backend.
+
+The installer checks the ZIP and the complete list of extracted file hashes against
+separate SHA-256 digests in the catalog. Each use checks the cached manifest and model
+files under `/app/data/subsync/assets/speech/vosk/`. When refreshing the catalog, compute
+`manifestSha256` with `vosk_manifest_digest` on the verified model's relative paths and
+file hashes.
+
+Repairs stage a complete model alongside the live copy, preserve local additions and
+publish both files and metadata in one directory exchange. Allow space for the ZIP,
+the live model and the staged copy. The Docker image includes GNU `mv` with `--exchange`
+support. If the filesystem cannot exchange directories, repair stops with the live
+copy intact. Conflicting unmanaged files are left untouched. Interrupted older installs
+with a saved model are preserved in `.recovered-*/old/` under the cache directory.
+Increase the container memory limit before using the multi-gigabyte English models.
+
+For a custom model, place the files and JSON descriptors
 in the persistent `/app/data/subsync/assets/speech`
 directory. Name each descriptor for the **reference audio language**, using SubSync's
 three-letter code. For English, use one of these files:
 
-- `eng.vosk.speech` with `{"vosk":{"model":"./vosk-model-small-en-us-0.15"}}`.
+- `eng.vosk.speech` with `{"vosk":{"model":"./my-english-model"}}`.
   Extract the Vosk model into the named directory beside the descriptor.
 - `eng.whisper.speech` with `{"whisper":{"model":"./ggml-base.bin"}}`.
   Place the whisper.cpp model file beside the descriptor. A multilingual model
@@ -352,7 +399,6 @@ three-letter code. For English, use one of these files:
 
 Choose the speech backend in the dashboard's run settings or set
 `SUBSYNC_SPEECH_ENGINE=vosk` or `SUBSYNC_SPEECH_ENGINE=whisper` for scheduled runs.
-For a non-English Vosk run, a missing descriptor reports the expected filename.
 
 ### Whisper GPU acceleration
 
@@ -456,12 +502,16 @@ time for first-use asset downloads and queued invocations.
 
 ### Web server and Docker runtime
 
+If a mounted volume refuses ownership changes, the entrypoint checks access as the
+application user. Startup requires writable data, SubSync, database and log directories,
+and read/write access to existing SQLite files. Invalid UID or GID settings still stop startup.
+
 | Variable           | Image/application default           | Description                                                                                                                                                                         |
 | :----------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WEB_PORT`         | `3000`                              | Internal HTTP/WebSocket port. Update the Compose port mapping if this changes.                                                                                                      |
 | `WEB_HOST`         | `0.0.0.0`                           | Listen address inside the container. Docker sets 0.0.0.0 for published ports. Outside Docker the default is loopback.                                                                                                   |
-| `PUID`             | `1000`                              | UID used by the application for mounted files. The entrypoint adjusts the `node` user and ownership of `/app/data`.                                                                 |
-| `PGID`             | `1000`                              | GID used by the application. The supplied Compose file uses `${PGID:-100}`; choose the group matching your media permissions.                                                       |
+| `PUID`             | `1000`                              | UID used by the application for mounted files. Startup stops if either ID is invalid or cannot be applied.                                                                 |
+| `PGID`             | `1000`                              | GID used by the application. Compose defaults to 100. Use decimal IDs without leading zeros.                                                       |
 | `TZ`               | _(not explicitly set by the image)_ | Container timezone for cron and timestamps, e.g. `Europe/Bucharest`. The Compose example sets `Europe/Rome`.                                                                        |
 | `NODE_OPTIONS`     | `--max-old-space-size=512`          | Node.js options; this default limits its JavaScript heap to 512 MiB. Python, FFmpeg, and native engine memory are separate from the Node heap.                                      |
 | `PYTHONUNBUFFERED` | `1`                                 | Enables unbuffered Python output for streamed engine logs.                                                                                                                          |

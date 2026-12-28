@@ -1,6 +1,6 @@
 import { standaloneHistory, translationPath, TranslationRecord } from './translationHistory';
 import { computeSrtFingerprint } from './fingerprint';
-import { currentSignal, runSetting } from './runSettings';
+import { currentSignal, runSetting, speechBackend } from './runSettings';
 import { selectAudio, subtitleLanguage } from './audioTrack';
 import { publishSubtitle } from './subtitleOutput';
 import { mkdtemp, rm } from 'fs/promises';
@@ -65,6 +65,7 @@ export async function generateSubsyncSubtitles(
   onLog?: (chunk: string) => void,
   history = standaloneHistory,
   replacement?: TranslationRecord['pending'],
+  onModel?: (model: string) => void,
 ): Promise<ProcessingResult> {
   const outputPath = buildOutputPath(srtPath, getSuffixConfig().subsync);
   if (resolve(outputPath) === resolve(srtPath))
@@ -150,7 +151,7 @@ export async function generateSubsyncSubtitles(
     if (configuredRefLang && !refLang) {
       throw new Error(`SUBSYNC_REF_LANG is unsupported by SubSync: ${process.env.SUBSYNC_REF_LANG}`);
     }
-    const speechEngine = String(runSetting('speechEngine') ?? (process.env.SUBSYNC_SPEECH_ENGINE || 'sphinx'));
+    const speechEngine = speechBackend(runSetting('speechEngine'));
     if (!['sphinx', 'vosk', 'whisper'].includes(speechEngine)) {
       throw new Error('SUBSYNC_SPEECH_ENGINE must be sphinx, vosk, or whisper');
     }
@@ -158,6 +159,12 @@ export async function generateSubsyncSubtitles(
     if (!/^[1-9]\d*$/.test(jobs) || !Number.isSafeInteger(Number(jobs))) {
       throw new Error('SUBSYNC_JOBS must be a positive integer');
     }
+    const model =
+      speechEngine === 'whisper'
+        ? runSetting('whisperModel')
+        : speechEngine === 'vosk'
+          ? runSetting('voskModel')
+          : undefined;
     const gpuWhisper = speechEngine === 'whisper' && process.env.SUBSYNC_WHISPER_GPU === '1';
     if (gpuWhisper && jobs !== '1') {
       onLog?.(`Whisper Vulkan limits decoder workers to 1 per file (requested ${jobs}).\n`);
@@ -214,8 +221,18 @@ export async function generateSubsyncSubtitles(
         python,
         remainingTimeout(deadline),
         onLog,
-        [bridge, '--notify-ready', lockPath, ...args],
-        releaseStartup,
+        [
+          bridge,
+          '--notify-ready',
+          lockPath,
+          ...(model ? ['--' + speechEngine + '-model', String(model)] : []),
+          ...args,
+        ],
+        (line) => {
+          releaseStartup?.();
+          const name = line.trim().match(/^ready (.+)$/)?.[1];
+          if (name) onModel?.(name);
+        },
       );
       if (!isNonEmptyFile(tempOutput)) {
         throw Object.assign(new Error('SubSync did not produce a non-empty subtitle file'), { stdout, stderr });

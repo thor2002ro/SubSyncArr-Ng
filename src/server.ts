@@ -1,6 +1,10 @@
 import { resourceUsage } from './resources';
 import {
   ATTEMPT_FIELDS,
+  defaultVoskModel,
+  voskModels,
+  defaultWhisperModel,
+  whisperModels,
   MAX_ATTEMPTS,
   parseRunSettings,
   RUN_FIELDS,
@@ -274,6 +278,10 @@ export class SubsyncarrPlusServer {
     this.app.get('/api/run/settings', (_req, res) => {
       res.json({
         fields: RUN_FIELDS,
+        voskModels,
+        defaultVoskModel: defaultVoskModel(),
+        whisperModels,
+        defaultWhisperModel: defaultWhisperModel(),
         attemptFields: ATTEMPT_FIELDS,
         maxAttempts: MAX_ATTEMPTS,
         translationLanguages: TRANSLATION_LANGUAGES,

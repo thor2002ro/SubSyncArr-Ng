@@ -1,5 +1,7 @@
 import { currentSignal, runSetting } from './runSettings';
 import { spawn } from 'child_process';
+import { createInterface } from 'readline';
+import { Readable } from 'stream';
 import { basename, dirname, join } from 'path';
 import { statSync } from 'fs';
 
@@ -68,7 +70,7 @@ export function execPromise(
   timeoutMs?: number,
   onLog?: (chunk: string) => void,
   args?: string[],
-  onReady?: () => void,
+  onReady?: (line: string) => void,
 ): Promise<{ stdout: string; stderr: string }> {
   const timeout = timeoutMs ?? getTimeoutMs();
   return new Promise((resolve, reject) => {
@@ -84,7 +86,7 @@ export function execPromise(
     });
     // Bridges may signal readiness on a dedicated pipe without adding control
     // messages to the engine's stdout/stderr logs.
-    if (onReady) child.stdio[3]?.once('data', onReady);
+    if (onReady && child.stdio[3] instanceof Readable) createInterface({ input: child.stdio[3] }).once('line', onReady);
     let stdout = '';
     let stderr = '';
     let isTimedOut = false;

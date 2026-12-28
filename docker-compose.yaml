@@ -37,6 +37,8 @@ services:
       - INCLUDE_ENGINES=ffsubsync,autosubsync,alass,subsync
       # SubSync settings (all three speech backends are bundled):
       # - SUBSYNC_SPEECH_ENGINE=whisper # sphinx (default), vosk, or whisper
+      # - SUBSYNC_VOSK_MODEL=auto # Audio language, English defaults to en-us-0.22-lgraph
+      # - SUBSYNC_WHISPER_MODEL=large-v3-turbo-q5_0 # Default on both CPU and GPU
       # - SUBSYNC_WHISPER_GPU=1         # Enable Vulkan when using Whisper
       # - SUBSYNC_SUB_LANG=ron          # Override subtitle language; otherwise inferred
       # - SUBSYNC_REF_LANG=eng          # Set when audio language metadata is missing/wrong
