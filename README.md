@@ -386,11 +386,17 @@ directory without overwriting newer files. If a repair is interrupted or two ver
 conflict, check `.recovered-*/old/` under the cache directory for preserved files.
 On the next Vosk preparation, cleanup identifies unpublished copies by
 their staging marker and directory identity. It removes only model files matching
-the pinned manifest and preserves local additions and edits. Busy files and files
-on mounts without read lease support are retained. Cleanup errors are logged
+the pinned manifest and preserves local additions and edits. If a staged file or its
+manifest is busy, the next Vosk preparation retries cleanup only for the
+recorded files. Recovery tracks inode, size and modification time across ownership
+changes and interrupted retries, then verifies file contents before deletion.
+When the filesystem reports
+that leases are unsupported, cleanup retains the files without retrying. Malformed recovery manifests are left
+for manual review. Cleanup errors are logged
 and do not prevent loading a healthy model. After an interrupted cleanup or a
-conflict, also check `.recovered-*/.checking-*/`. Older unmarked recovery directories
-are left intact for manual review.
+conflict, also check `.recovered-*/.checking-*/`. Cleanup discards empty or malformed JSON
+retry records without deleting the recovered model files. Unmarked recovery
+directories are left intact for manual review.
 Increase the container memory limit before using the multi-gigabyte English models.
 
 For a custom model, place the files and JSON descriptors

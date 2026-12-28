@@ -42,7 +42,8 @@ if [ "${SUBSYNC_WHISPER_GPU:-0}" = 1 ]; then
 fi
 
 # Some writable network mounts do not allow ownership changes.
-if ! chown -R node:node /app/data 2>/dev/null; then
+# Avoid unnecessary metadata writes on already-owned files.
+if ! find /app/data \( ! -user "$PUID" -o ! -group "$PGID" \) -exec chown -h node:node {} + 2>/dev/null; then
   echo "Could not change data ownership. Checking access as node." >&2
 fi
 

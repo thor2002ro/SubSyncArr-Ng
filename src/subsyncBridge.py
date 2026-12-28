@@ -1,9 +1,11 @@
 """Run SubSync concurrently while protecting its shared model cache."""
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -158,24 +160,66 @@ def pending_vosk_marker(recovery, stat):
     return recovery / f'.pending-{stat.st_dev}-{stat.st_ino}'
 
 
-def discard_vosk_file(item, recovery, matches):
+def vosk_read_lease(source, main_thread):
+    try:
+        if main_thread:
+            fcntl.fcntl(source, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        else:
+            # Workers cannot set SIGIO handlers. Acquire the lease in a helper
+            # sharing the same open file description, then verify it outlived the helper.
+            result = subprocess.run([
+                sys.executable, '-I', '-S', '-c',
+                'import fcntl, signal\nsignal.signal(signal.SIGIO, signal.SIG_IGN)\n'
+                'try: fcntl.fcntl(0, fcntl.F_SETLEASE, fcntl.F_RDLCK)\n'
+                'except OSError as error: raise SystemExit(error.errno)'
+            ], stdin=source, stderr=subprocess.DEVNULL)
+            if result.returncode:
+                raise OSError(result.returncode, 'Could not acquire Vosk read lease')
+        return fcntl.fcntl(source, fcntl.F_GETLEASE) == fcntl.F_RDLCK
+    except AttributeError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+            return None  # Permanently unsupported. Retain the file without retrying.
+        return False
+
+
+def discard_vosk_file(item, recovery, matches, expected_id=None):
+    """Return False when cleanup should retry a matching file later."""
     # Claim the file before checking it. A replacement at the original path
     # must never be unlinked, including when restoring a conflicting edit.
     holding = Path(mkdtemp(prefix='.checking-', dir=recovery))
     claimed = holding / item.name
     try:
-        item.rename(claimed)
-        before = claimed.lstat()
+        # Pin the inode across rename so a replacement cannot reuse its number.
+        fd = os.open(item, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            original = os.fstat(fd)
+            if expected_id is not None and expected_id != [original.st_ino, original.st_ctime_ns]:
+                return True
+            item.rename(claimed)
+            before = claimed.lstat()
+            if not os.path.samestat(original, before):
+                return True
+        finally:
+            os.close(fd)
         if claimed.is_symlink() or not claimed.is_file() or not matches(claimed):
-            return
-        # A writer may still hold the original inode after the rename.
-        with claimed.open('rb') as source:
-            try:
-                fcntl.fcntl(source, fcntl.F_SETLEASE, fcntl.F_RDLCK)
-            except (AttributeError, OSError):
-                return  # Busy or unsupported filesystem. Preserve the file.
-            if claimed.lstat().st_ctime_ns == before.st_ctime_ns:
+            return True
+        main_thread = threading.current_thread() is threading.main_thread()
+        if main_thread:
+            previous = signal.signal(signal.SIGIO, signal.SIG_IGN)
+        try:
+            with claimed.open('rb') as source:
+                lease = vosk_read_lease(source, main_thread)
+                if lease is None:
+                    return True
+                if not lease or claimed.lstat().st_ctime_ns != before.st_ctime_ns:
+                    return False
                 claimed.unlink()
+                return True
+        finally:
+            if main_thread:
+                signal.signal(signal.SIGIO, previous)
     finally:
         if os.path.lexists(claimed):
             subprocess.run(['mv', '--no-clobber', '--no-copy', '-T', str(claimed), str(item)], check=True)
@@ -185,41 +229,92 @@ def discard_vosk_file(item, recovery, matches):
             print(f'Preserved conflicting Vosk file at {claimed}', file=sys.stderr)
 
 
-def clean_vosk_stage(old):
+def recovery_identity(stat):
+    # chown and the claim/restore rename change ctime even when content is unchanged.
+    # Keep ctime for in-flight checks only. Cleanup also verifies the pinned digest.
+    return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def vosk_identity(path):
+    return recovery_identity(path.lstat())
+
+
+def matches_recovery_id(saved, stat):
+    # Accept earlier two-field records only when their original ctime still matches.
+    return saved in (recovery_identity(stat), [stat.st_ino, stat.st_ctime_ns])
+
+
+def save_vosk_retry(pending, remaining):
+    with TemporaryDirectory(dir=pending.parent) as temp:
+        state = Path(temp) / 'pending'
+        state.write_text(json.dumps(remaining), encoding='utf8')
+        state.replace(pending)
+
+
+def clean_vosk_stage(old, pending):
     # A pending directory can acquire local files after an interrupted exchange.
     marker = old / '.verified.json'
     if marker.is_symlink() or not marker.is_file():
-        return
+        return True
     try:
         raw = marker.read_bytes()
         manifest = json.loads(raw)
-    except ValueError:
-        return
+        # A legacy empty marker identifies the directory, never its individual files.
+        remaining = json.loads(pending.read_bytes())
+        if not isinstance(remaining, dict) or not remaining:
+            return True
+    except (ValueError, RecursionError):
+        return True
     files = manifest.get('files') if isinstance(manifest, dict) else None
-    if not isinstance(files, dict):
-        return
+    if not isinstance(files, dict) or not all(isinstance(value, str) for value in files.values()):
+        return True
     digest = vosk_manifest_digest(files)
     if not any(model['sha256'] == manifest.get('archive') and model['manifestSha256'] == digest
                for model in VOSK['models'].values()):
-        return
+        return True
 
+    retry = {}
+    marker_stat = marker.lstat()
+    marker_id = recovery_identity(marker_stat)
     for path, expected in files.items():
+        if path not in remaining:
+            continue
         try:
             item = vosk_file(old, path)
         except (ValueError, RuntimeError):
             continue  # Keep local symlinks and their targets.
         if not item.is_file():
             continue
-        discard_vosk_file(item, old.parent, lambda candidate: file_digest(candidate) == expected)
+        before = item.lstat()
+        if not matches_recovery_id(remaining[path], before):
+            continue
+        if not discard_vosk_file(item, old.parent, lambda candidate: file_digest(candidate) == expected,
+                                 [before.st_ino, before.st_ctime_ns]):
+            after = item.lstat()
+            if os.path.samestat(before, after):
+                retry[path] = recovery_identity(before)
         parent = item.parent
         while parent != old and not any(parent.iterdir()):
             parent.rmdir()
             parent = parent.parent
 
+    # Keep both markers until every busy file can be checked again.
+    original_marker = matches_recovery_id(remaining.get(marker.name), marker_stat)
+    if retry:
+        if original_marker:
+            retry[marker.name] = marker_id
+        save_vosk_retry(pending, retry)
+        return False
+    if not original_marker:
+        return True
     if raw == json.dumps({'archive': manifest['archive'], 'files': files}).encode():
-        discard_vosk_file(marker, old.parent, lambda candidate: candidate.read_bytes() == raw)
+        if not discard_vosk_file(marker, old.parent, lambda candidate: candidate.read_bytes() == raw,
+                                 [marker_stat.st_ino, marker_stat.st_ctime_ns]):
+            save_vosk_retry(pending, {marker.name: marker_id})
+            return False
     if not any(old.iterdir()):
         old.rmdir()
+    return True
 
 
 def clean_vosk_installs(directory):
@@ -230,8 +325,7 @@ def clean_vosk_installs(directory):
             if recovery.is_symlink() or old.is_symlink() or not old.is_dir():
                 continue
             pending = pending_vosk_marker(recovery, old.stat())
-            if pending.is_file():
-                clean_vosk_stage(old)
+            if pending.is_file() and not pending.is_symlink() and clean_vosk_stage(old, pending):
                 pending.unlink()
                 if not any(recovery.iterdir()):
                     recovery.rmdir()
@@ -239,16 +333,19 @@ def clean_vosk_installs(directory):
             print(f'Could not clean Vosk recovery {recovery}: {error}', file=sys.stderr)
 
     for scratch in directory.glob('.install-????????'):
-        if scratch.is_symlink() or not (scratch / '.vosk-install').is_file():
-            continue
-        # Older versions moved the entire live model here before publishing.
-        # The scratch name does not identify which model was interrupted.
-        if (scratch / 'old').exists() or (scratch / 'old').is_symlink():
-            recovered = directory / scratch.name.replace('.install-', '.recovered-')
-            scratch.rename(recovered)
-            print(f'Preserved interrupted Vosk installation at {recovered}', file=sys.stderr)
-        else:
-            shutil.rmtree(scratch)
+        try:
+            if scratch.is_symlink() or not (scratch / '.vosk-install').is_file():
+                continue
+            # Older versions moved the entire live model here before publishing.
+            # The scratch name does not identify which model was interrupted.
+            if (scratch / 'old').exists() or (scratch / 'old').is_symlink():
+                recovered = directory / scratch.name.replace('.install-', '.recovered-')
+                scratch.rename(recovered)
+                print(f'Preserved interrupted Vosk installation at {recovered}', file=sys.stderr)
+            else:
+                shutil.rmtree(scratch)
+        except OSError as error:
+            print(f'Could not clean Vosk installation {scratch}: {error}', file=sys.stderr)
 
 
 def publish_vosk(staged, target, files, managed, lock):
@@ -273,7 +370,7 @@ def publish_vosk(staged, target, files, managed, lock):
     old = recovery / 'old'
     original = staged.stat()
     pending = pending_vosk_marker(recovery, original)
-    pending.touch()
+    save_vosk_retry(pending, {path: vosk_identity(staged / path) for path in [*files, '.verified.json']})
     staged.rename(old)
     try:
         subprocess.run(['mv', '--exchange', '--no-copy', '-T', str(old), str(target)],
@@ -285,29 +382,39 @@ def publish_vosk(staged, target, files, managed, lock):
             recovery.rmdir()
         raise
 
-    pending.unlink()
-
     # Move additions from the actual previous directory, including late writes.
     # A conflict at the new location keeps both versions for manual recovery.
     def reconcile(directory):
         for item in directory.iterdir():
-            relative = item.relative_to(old)
-            dest = target / relative
-            if str(relative) in files or str(relative) == '.verified.json':
-                if previous.get(str(relative)) == version(item):
-                    item.unlink()
-            elif not dest.exists() and not dest.is_symlink():
-                subprocess.run(['mv', '--no-clobber', '--no-copy', '-T', str(item), str(dest)], check=True)
-            elif (item.is_dir() and not item.is_symlink()
-                  and dest.is_dir() and not dest.is_symlink()):
-                reconcile(item)
+            try:
+                relative = item.relative_to(old)
+                dest = target / relative
+                if str(relative) in files or str(relative) == '.verified.json':
+                    saved = previous.get(str(relative))
+                    if saved == version(item):
+                        # Rename changes ctime. Hash before claiming, then verify the
+                        # original version again in case a writer changed it during hashing.
+                        digest = file_digest(item)
+                        if saved == version(item):
+                            discard_vosk_file(item, recovery, lambda path: file_digest(path) == digest,
+                                              [saved[0], saved[3]])
+                elif not dest.exists() and not dest.is_symlink():
+                    subprocess.run(['mv', '--no-clobber', '--no-copy', '-T', str(item), str(dest)], check=True)
+                elif (item.is_dir() and not item.is_symlink()
+                      and dest.is_dir() and not dest.is_symlink()):
+                    reconcile(item)
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f'Could not reconcile previous Vosk file {item}: {error}', file=sys.stderr)
         if not any(directory.iterdir()):
             directory.rmdir()
 
     try:
         reconcile(old)
-        if not old.exists():
+        pending.unlink()
+        if not any(recovery.iterdir()):
             recovery.rmdir()
+    except OSError as error:
+        print(f'Could not clean previous Vosk model {recovery}: {error}', file=sys.stderr)
     finally:
         if recovery.exists():
             print(f'Preserved previous Vosk files at {recovery}', file=sys.stderr)
@@ -329,10 +436,11 @@ def prepare_vosk(lock_path, lang):
             raise ValueError(f'Refusing to overwrite an unmanaged Vosk model at {target}')
         try:
             saved = json.loads(marker.read_text(encoding='utf8'))
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, ValueError, RecursionError):
             saved = None
         managed = saved.get('files') if isinstance(saved, dict) and saved.get('archive') == checksum else None
-        if not isinstance(managed, dict) or vosk_manifest_digest(managed) != model['manifestSha256']:
+        if (not isinstance(managed, dict) or not all(isinstance(value, str) for value in managed.values())
+                or vosk_manifest_digest(managed) != model['manifestSha256']):
             managed = {}
         if target.exists() and not managed and not any((target / path).is_file() for path in layouts):
             raise ValueError(f'Refusing to overwrite an unmanaged Vosk model at {target}')
