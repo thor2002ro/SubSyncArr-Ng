@@ -384,8 +384,9 @@ support. If the filesystem cannot exchange directories, repair stops with the li
 copy intact. After the exchange, the installer moves local additions from the previous
 directory without overwriting newer files. If a repair is interrupted or two versions
 conflict, check `.recovered-*/old/` under the cache directory for preserved files.
-On the next Vosk preparation, cleanup removes unpublished copies identified by
-their staging marker and directory identity. Older unmarked recovery directories
+On the next Vosk preparation, cleanup identifies unpublished copies by
+their staging marker and directory identity. It removes only model files matching
+the pinned manifest and preserves local additions and edits. Older unmarked recovery directories
 are left intact for manual review.
 Increase the container memory limit before using the multi-gigabyte English models.
 

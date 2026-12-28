@@ -158,6 +158,46 @@ def pending_vosk_marker(recovery, stat):
     return recovery / f'.pending-{stat.st_dev}-{stat.st_ino}'
 
 
+def clean_vosk_stage(old):
+    # A pending directory can acquire local files after an interrupted exchange.
+    marker = old / '.verified.json'
+    if marker.is_symlink() or not marker.is_file():
+        return
+    try:
+        raw = marker.read_bytes()
+        manifest = json.loads(raw)
+    except ValueError:
+        return
+    files = manifest.get('files') if isinstance(manifest, dict) else None
+    if not isinstance(files, dict):
+        return
+    digest = vosk_manifest_digest(files)
+    if not any(model['sha256'] == manifest.get('archive') and model['manifestSha256'] == digest
+               for model in VOSK['models'].values()):
+        return
+
+    for path, expected in files.items():
+        try:
+            item = vosk_file(old, path)
+        except (ValueError, RuntimeError):
+            continue  # Keep local symlinks and their targets.
+        if not item.is_file():
+            continue
+        before = item.stat()
+        if file_digest(item) != expected or item.lstat().st_ctime_ns != before.st_ctime_ns:
+            continue
+        item.unlink()
+        parent = item.parent
+        while parent != old and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+
+    if raw == json.dumps({'archive': manifest['archive'], 'files': files}).encode() and marker.read_bytes() == raw:
+        marker.unlink()
+    if not any(old.iterdir()):
+        old.rmdir()
+
+
 def clean_vosk_installs(directory):
     # Only the unpublished staging directory matches the recorded identity.
     for recovery in directory.glob('.recovered-????????'):
@@ -166,7 +206,7 @@ def clean_vosk_installs(directory):
             continue
         pending = pending_vosk_marker(recovery, old.stat())
         if pending.is_file():
-            shutil.rmtree(old)
+            clean_vosk_stage(old)
             pending.unlink()
             if not any(recovery.iterdir()):
                 recovery.rmdir()
