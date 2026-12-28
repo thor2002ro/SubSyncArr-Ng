@@ -50,13 +50,13 @@ fi
 gosu node sh -ec '
   check_dir() {
     mkdir -p "$1"
+    test -r "$1" || { echo "Directory is not readable by node: $1" >&2; exit 1; }
     probe=$(mktemp "$1/.write-test.XXXXXXXX")
     rm "$probe"
   }
   db=${DB_PATH:-/app/data/subsyncarr-plus.db}
   db_dir=$(dirname "$db")
   check_dir /app/data
-  check_dir /app/data/subsync
   if [ "$db_dir" != /app/data ]; then check_dir "$db_dir"; fi
   check_dir "$db_dir/logs"
   for file in "$db" "$db-wal" "$db-shm"; do
@@ -67,11 +67,25 @@ gosu node sh -ec '
   done
   case ",$(printf %s "${INCLUDE_ENGINES:-}" | tr -d "[:space:]")," in
     ,,|*,subsync,*)
+      check_dir /app/data/subsync
+      lock=${SUBSYNC_LOCK_PATH:-/home/node/.config/subsync/.subsyncarr.lock}
+      mkdir -p "$(dirname "$lock")"
+      check_lock() {
+        if [ -e "$1" ] && ! test -f "$1"; then
+          echo "Invalid SubSync lock file: $1" >&2
+          exit 1
+        fi
+        : >> "$1"
+      }
+      check_lock "$lock"
       assets=/app/data/subsync/assets
       check_dir "$assets"
       check_dir "$assets/speech"
       case "${SUBSYNC_SPEECH_ENGINE:-sphinx}" in
-        vosk|whisper) check_dir "$assets/speech/$SUBSYNC_SPEECH_ENGINE" ;;
+        vosk|whisper)
+          check_dir "$assets/speech/$SUBSYNC_SPEECH_ENGINE"
+          check_lock "$lock.$SUBSYNC_SPEECH_ENGINE"
+          ;;
       esac
       ;;
   esac

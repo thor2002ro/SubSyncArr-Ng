@@ -154,7 +154,23 @@ def vosk_manifest_digest(files):
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
+def pending_vosk_marker(recovery, stat):
+    return recovery / f'.pending-{stat.st_dev}-{stat.st_ino}'
+
+
 def clean_vosk_installs(directory):
+    # Only the unpublished staging directory matches the recorded identity.
+    for recovery in directory.glob('.recovered-????????'):
+        old = recovery / 'old'
+        if recovery.is_symlink() or old.is_symlink() or not old.is_dir():
+            continue
+        pending = pending_vosk_marker(recovery, old.stat())
+        if pending.is_file():
+            shutil.rmtree(old)
+            pending.unlink()
+            if not any(recovery.iterdir()):
+                recovery.rmdir()
+
     for scratch in directory.glob('.install-????????'):
         if scratch.is_symlink() or not (scratch / '.vosk-install').is_file():
             continue
@@ -168,7 +184,7 @@ def clean_vosk_installs(directory):
             shutil.rmtree(scratch)
 
 
-def publish_vosk(staged, target, files, managed):
+def publish_vosk(staged, target, files, managed, lock):
     if not target.exists():
         staged.rename(target)
         return
@@ -188,15 +204,21 @@ def publish_vosk(staged, target, files, managed):
     # Keep the exchanged directory outside temporary cleanup, even on SIGKILL.
     recovery = Path(mkdtemp(prefix='.recovered-', dir=target.parent))
     old = recovery / 'old'
+    original = staged.stat()
+    pending = pending_vosk_marker(recovery, original)
+    pending.touch()
     staged.rename(old)
-    original = old.stat()
     try:
-        subprocess.run(['mv', '--exchange', '--no-copy', '-T', str(old), str(target)], check=True)
+        subprocess.run(['mv', '--exchange', '--no-copy', '-T', str(old), str(target)],
+                       check=True, pass_fds=(lock.fileno(),))
     except (OSError, subprocess.CalledProcessError):
         if os.path.samestat(original, old.stat()):
             old.rename(staged)
+            pending.unlink()
             recovery.rmdir()
         raise
+
+    pending.unlink()
 
     # Move additions from the actual previous directory, including late writes.
     # A conflict at the new location keeps both versions for manual recovery.
@@ -267,7 +289,7 @@ def prepare_vosk(lock_path, lang):
             if vosk_manifest_digest(manifest['files']) != model['manifestSha256']:
                 raise ValueError(f'Unexpected Vosk model contents: {name}')
             (staged / marker.name).write_text(json.dumps(manifest), encoding='utf8')
-            publish_vosk(staged, target, manifest['files'], managed)
+            publish_vosk(staged, target, manifest['files'], managed, lock)
     return name
 
 

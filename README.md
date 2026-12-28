@@ -309,7 +309,7 @@ when that copy has been consumed by replacement or an external tool.
 | `SUBSYNC_PYTHON`        | `/opt/subsync/bin/python`            | Interpreter containing the pinned SubSync fork. Runs the bundled bridge, which coordinates concurrent cache readers and missing-asset downloads. Set this to your SubSync venv's Python for a non-Docker install.     |
 | `SUBSYNC_JOBS`          | `1`                                  | Positive integer limiting internal decoder workers per process. File concurrency follows `MAX_CONCURRENT_SYNC_TASKS`.                                                                                                 |
 | `SUBSYNC_FFPROBE_PATH`  | `/usr/bin/ffprobe`                   | Direct metadata-probe executable. Its invocation bypasses the image's PATH wrapper so timeout handling reaches the probe process.                                                                                     |
-| `SUBSYNC_LOCK_PATH`     | `~/.config/subsync/.subsyncarr.lock` | Shared read lock during alignment. Whisper uses a separate `.whisper` lock next to this file. All instances sharing the cache must use the same lock file. The image links `~/.config/subsync` to persistent `/app/data/subsync`. |
+| `SUBSYNC_LOCK_PATH`     | `~/.config/subsync/.subsyncarr.lock` | Shared read lock during alignment. Whisper and Vosk use adjacent `.whisper` and `.vosk` locks. When SubSync is enabled, startup checks that the application user can open the shared lock and the selected backend’s lock for writing. All instances sharing the cache must use the same lock file. The image links `~/.config/subsync` to persistent `/app/data/subsync`. |
 
 PocketSphinx models and translation dictionaries are downloaded on first use and
 reused from `/app/data/subsync`. Runs with every required asset cached skip update checks;
@@ -384,6 +384,9 @@ support. If the filesystem cannot exchange directories, repair stops with the li
 copy intact. After the exchange, the installer moves local additions from the previous
 directory without overwriting newer files. If a repair is interrupted or two versions
 conflict, check `.recovered-*/old/` under the cache directory for preserved files.
+On the next Vosk preparation, cleanup removes unpublished copies identified by
+their staging marker and directory identity. Older unmarked recovery directories
+are left intact for manual review.
 Increase the container memory limit before using the multi-gigabyte English models.
 
 For a custom model, place the files and JSON descriptors
