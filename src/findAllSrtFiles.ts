@@ -65,7 +65,11 @@ export async function findAllSrtFiles(
       .filter(Boolean) || [];
   const scanErrors: NonNullable<ScanResult['scanErrors']> = [];
   function report(path: string, error: unknown) {
-    const message = `Cannot scan ${path}: ${String(error)}`;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    const message =
+      code === 'EACCES' || code === 'EPERM'
+        ? `Cannot scan ${path}: permission denied (${code}). Continuing with other paths. Check PUID/PGID and directory access, or add this path to EXCLUDE_PATHS.`
+        : `Cannot scan ${path}: ${String(error)}`;
     console.warn(message);
     scanErrors.push({ path, message });
   }

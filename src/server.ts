@@ -169,7 +169,7 @@ export class SubsyncarrPlusServer {
 
       let resolvedPath: string;
       try {
-        resolvedPath = fs.realpathSync(normalizedRequest);
+        resolvedPath = await fs.promises.realpath(normalizedRequest);
       } catch (err: unknown) {
         const code = (err as { code?: string }).code;
         if (code === 'ENOENT') return res.status(404).json({ error: 'path does not exist' });
@@ -177,23 +177,19 @@ export class SubsyncarrPlusServer {
         return res.status(500).json({ error: (err as Error).message });
       }
 
-      const isAllowed = roots.some((root) => {
-        let r: string;
-        try {
-          r = fs.realpathSync(resolvePath(root));
-        } catch {
-          return false;
-        }
-        return resolvedPath === r || resolvedPath.startsWith(r + '/');
-      });
+      const resolvedRoots = await Promise.all(
+        roots.map((root) => fs.promises.realpath(resolvePath(root)).catch(() => null)),
+      );
+      const isAllowed = resolvedRoots.some(
+        (root) => root !== null && (resolvedPath === root || resolvedPath.startsWith(root + '/')),
+      );
       if (!isAllowed) {
         return res.status(403).json({ error: 'path outside SCAN_PATHS' });
       }
 
       try {
         const isSource = sourceSubtitleFilter();
-        const entries = fs
-          .readdirSync(resolvedPath, { withFileTypes: true })
+        const entries = (await fs.promises.readdir(resolvedPath, { withFileTypes: true }))
           .filter((d) => !d.name.startsWith('.') && (d.isDirectory() || d.isFile()))
           .map((d) => ({
             name: d.name,

@@ -513,9 +513,8 @@ class SubsyncarrPlusClient {
     });
 
     document.getElementById('pickerSort').addEventListener('change', () => {
-      const tree = document.getElementById('folderTree');
       document.getElementById('pickerSortStatus').textContent = '';
-      for (const branch of [tree, ...tree.querySelectorAll('.tree-children')]) this.sortPickerBranch(branch);
+      for (const sort of this.pickerSorters) sort();
     });
 
     document.getElementById('closeModal').addEventListener('click', () => {
@@ -665,6 +664,11 @@ class SubsyncarrPlusClient {
 
   closeModal(id) {
     if (id === 'runSettingsModal') this.invalidatePreview();
+    if (id === 'customPathModal') {
+      this.pickerTimestampRequests = null;
+      this.pickerSorters.clear();
+      document.getElementById('folderTree').replaceChildren();
+    }
     document.getElementById(id).classList.add('hidden');
     if (id === 'fileLogsModal') {
       this.activeModalFile = null;
@@ -682,13 +686,14 @@ class SubsyncarrPlusClient {
   async openPicker() {
     this.selectedPaths = [];
     this.pickerTimestampRequests = new Map();
+    this.pickerSorters = new Set();
     document.getElementById('pickerSortStatus').textContent = '';
     this.renderSelectedPaths();
     const tree = document.getElementById('folderTree');
     tree.innerHTML = '<div class="tree-loading">Loading…</div>';
     this.openModal('customPathModal');
+    const requests = this.pickerTimestampRequests;
     try {
-      const requests = this.pickerTimestampRequests;
       const data = await this.fetchBrowse(null);
       if (requests !== this.pickerTimestampRequests) return;
       tree.innerHTML = '';
@@ -696,9 +701,10 @@ class SubsyncarrPlusClient {
         tree.innerHTML = '<div class="tree-empty">No paths configured. Set SCAN_PATHS env var.</div>';
         return;
       }
-      data.entries.forEach((entry) => tree.appendChild(this.makeTreeRow(entry, 0)));
-      this.sortPickerBranch(tree);
+      this.renderPickerBranch(tree, data.entries, 0);
+      if (data.entries.length === 1) tree.querySelector('.tree-toggle')?.click();
     } catch (err) {
+      if (requests !== this.pickerTimestampRequests) return;
       tree.innerHTML = `<div class="tree-error">Failed to load: ${this.escapeHtml(err.message)}</div>`;
     }
   }
@@ -732,35 +738,68 @@ class SubsyncarrPlusClient {
     return requests.get(path);
   }
 
-  async sortPickerBranch(branch) {
+  renderPickerBranch(branch, entries, depth) {
+    const pageSize = 100;
+    const rows = new Map();
+    const list = document.createElement('div');
+    const filter = document.createElement('input');
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'btn small';
+    filter.type = 'search';
+    filter.className = 'tree-filter';
+    filter.placeholder = 'Filter ' + entries.length + ' entries…';
+    filter.setAttribute('aria-label', 'Filter ' + (branch.dataset.browsePath || 'scan roots'));
+    let ordered = entries;
+    let matches;
+    let offset;
+
+    // Keep expanded subfolders when filtering or sorting, but only build visible pages.
+    const nextPage = () => {
+      const fragment = document.createDocumentFragment();
+      for (const entry of matches.slice(offset, offset + pageSize)) {
+        if (!rows.has(entry.path)) rows.set(entry.path, this.makeTreeRow(entry, depth));
+        fragment.append(rows.get(entry.path));
+      }
+      list.append(fragment);
+      offset = list.childElementCount;
+      more.hidden = offset >= matches.length;
+      more.textContent = 'Show more (' + (matches.length - offset) + ' remaining)';
+    };
+    const refresh = () => {
+      const query = filter.value.trim().toLowerCase();
+      matches = query ? ordered.filter((entry) => entry.name.toLowerCase().includes(query)) : ordered;
+      offset = 0;
+      list.replaceChildren();
+      if (!matches.length) list.textContent = 'No matching entries';
+      nextPage();
+    };
+    filter.oninput = refresh;
+    more.onclick = nextPage;
+    if (entries.length > pageSize) branch.append(filter);
+    branch.append(list, more);
     const sort = document.getElementById('pickerSort');
-    const newest = sort.value === 'newest';
-    const nodes = [...branch.children].filter((node) => node.classList.contains('tree-node'));
-    if (!nodes.length) return;
-    let times;
-    if (newest) {
-      const requests = this.pickerTimestampRequests;
-      try {
-        const { entries } = await this.fetchBrowse(branch.dataset.browsePath || null, true);
-        if (requests !== this.pickerTimestampRequests || !branch.isConnected || sort.value !== 'newest') return;
-        times = new Map(entries.map((entry) => [entry.path, entry.addedAt]));
-      } catch {
-        if (requests === this.pickerTimestampRequests && sort.value === 'newest') {
-          document.getElementById('pickerSortStatus').textContent = 'Could not load timestamps for some folders.';
+    const requests = this.pickerTimestampRequests;
+    const sortEntries = async () => {
+      if (sort.value === 'newest') {
+        try {
+          const data = await this.fetchBrowse(branch.dataset.browsePath || null, true);
+          if (requests !== this.pickerTimestampRequests || sort.value !== 'newest') return;
+          const times = new Map(data.entries.map((entry) => [entry.path, entry.addedAt]));
+          ordered = [...entries].sort((a, b) => (times.get(b.path) ?? 0) - (times.get(a.path) ?? 0));
+        } catch {
+          if (requests === this.pickerTimestampRequests && sort.value === 'newest')
+            document.getElementById('pickerSortStatus').textContent = 'Could not load timestamps for some folders.';
+          return;
         }
-        return;
+      } else {
+        ordered = entries;
       }
-    }
-    nodes.sort((a, b) => {
-      if (times) {
-        const time = (times.get(b.dataset.path) ?? 0) - (times.get(a.dataset.path) ?? 0);
-        if (time) return time;
-      } else if (a.dataset.isFile !== b.dataset.isFile) {
-        return a.dataset.isFile === 'true' ? 1 : -1;
-      }
-      return a.dataset.name.localeCompare(b.dataset.name);
-    });
-    for (const node of nodes) branch.appendChild(node);
+      refresh();
+    };
+    refresh();
+    this.pickerSorters.add(sortEntries);
+    if (sort.value === 'newest') sortEntries();
   }
 
   makeTreeRow(entry, depth) {
@@ -768,9 +807,6 @@ class SubsyncarrPlusClient {
     wrapper.className = 'tree-node';
 
     const isFile = entry.isDir === false;
-    wrapper.dataset.name = entry.name;
-    wrapper.dataset.isFile = String(isFile);
-    wrapper.dataset.path = entry.path;
 
     const row = document.createElement('div');
     row.className = isFile ? 'tree-row tree-row-file' : 'tree-row';
@@ -825,6 +861,7 @@ class SubsyncarrPlusClient {
     children.className = 'tree-children hidden';
     children.dataset.browsePath = entry.path;
     let loaded = false;
+    const requests = this.pickerTimestampRequests;
 
     const toggle = async () => {
       if (!loaded) {
@@ -835,6 +872,7 @@ class SubsyncarrPlusClient {
         chevron.textContent = '▼';
         try {
           const data = await this.fetchBrowse(entry.path);
+          if (requests !== this.pickerTimestampRequests) return;
           children.innerHTML = '';
           if (data.entries.length === 0) {
             const empty = document.createElement('div');
@@ -843,8 +881,7 @@ class SubsyncarrPlusClient {
             empty.textContent = '(empty)';
             children.appendChild(empty);
           } else {
-            data.entries.forEach((child) => children.appendChild(this.makeTreeRow(child, depth + 1)));
-            this.sortPickerBranch(children);
+            this.renderPickerBranch(children, data.entries, depth + 1);
           }
         } catch (err) {
           loaded = false;
@@ -885,6 +922,7 @@ class SubsyncarrPlusClient {
     const list = document.getElementById('selectedPaths');
     const empty = document.getElementById('selectedPathsEmpty');
     list.innerHTML = '';
+    document.getElementById('submitCustom').disabled = !this.selectedPaths.length;
     if (this.selectedPaths.length === 0) {
       empty.classList.remove('hidden');
       return;
@@ -1025,6 +1063,7 @@ class SubsyncarrPlusClient {
     const fields = document.getElementById('runSettingsFields');
     const error = document.getElementById('runSettingsError');
     const submit = document.getElementById('submitRunSettings');
+    document.getElementById('runSettingsForm').scrollTop = 0;
     document.getElementById('sequenceEditor').hidden = true;
     scope.textContent = 'Loading settings…';
     document.getElementById('previewRun').hidden = editActive;
@@ -1034,7 +1073,9 @@ class SubsyncarrPlusClient {
     error.textContent = '';
     submit.disabled = true;
     try {
-      const response = await fetch('/api/run/settings');
+      const response = await fetch('/api/run/settings', { cache: 'no-store' });
+      if (response.status === 404)
+        throw new Error('Run settings are unavailable. Update the server image and reload this page.');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       const active = editActive ? data.active : null;
@@ -1070,13 +1111,15 @@ class SubsyncarrPlusClient {
         label.append('First engine for fallback', first);
         engines.append(label);
       }
-      if (paths?.length === 1) scope.textContent = paths[0] + ' · ' + scope.textContent;
+      if (paths?.length)
+        scope.textContent =
+          (paths.length === 1 ? paths[0] : paths.length + ' selected paths') + ' · ' + scope.textContent;
       fields.append(engines);
 
       for (const [group, options] of Object.entries(data.fields)) {
         const panel = document.createElement('fieldset');
         const heading = document.createElement('legend');
-        heading.textContent = group === 'general' ? 'Run' : group;
+        heading.textContent = group === 'general' ? 'Run options' : group + ' options';
         panel.append(heading);
         for (const [name, title, type, min, max] of options) {
           const translation = type === 'translationLanguage' || type === 'translationProvider';
@@ -1159,6 +1202,7 @@ class SubsyncarrPlusClient {
     document.getElementById('previewResults').hidden = true;
     if (!this.pendingPreview) return;
     this.pendingPreview.abort();
+    document.getElementById('previewRun').textContent = 'Preview';
     this.pendingPreview = null;
     document.getElementById('previewRun').disabled = false;
     document.getElementById('submitRunSettings').disabled = false;
@@ -1187,6 +1231,9 @@ class SubsyncarrPlusClient {
     previewButton.disabled = true;
     submit.disabled = true;
     error.textContent = '';
+    const button = preview ? previewButton : submit;
+    const label = button.textContent;
+    button.textContent = preview ? 'Previewing…' : active ? 'Saving…' : 'Scanning…';
     try {
       if (settings.fallback && preferred) {
         if (!settings.engines.includes(preferred)) throw new Error('Select the preferred engine above.');
@@ -1222,6 +1269,7 @@ class SubsyncarrPlusClient {
       if (!controller?.signal.aborted) error.textContent = failure.message;
     } finally {
       if (!controller?.signal.aborted) {
+        button.textContent = label;
         this.pendingPreview = null;
         previewButton.disabled = false;
         submit.disabled = false;

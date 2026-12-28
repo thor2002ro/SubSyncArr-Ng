@@ -162,6 +162,18 @@ Vosk 0.3.50 and whisper.cpp 1.8.4 from checksum-pinned sources. The first build
 compiles Kaldi and Vulkan shaders and can take several minutes. Set
 `--build-arg VOSK_BUILD_JOBS=2` to reduce compiler memory use on smaller hosts.
 
+### Build and verify the local image
+
+Run `./builder.sh` from the checkout. Docker builds the current source, then the
+script starts a disposable container without external network access or media mounts.
+It verifies the dashboard files, engine selector, force option and retry settings
+before tagging the image `subsyncarr-ng:latest`.
+
+To limit compiler memory use, run `./builder.sh --build-arg VOSK_BUILD_JOBS=2`.
+The script does not publish images or replace running containers. With the
+included Compose file, apply the verified image using
+`docker compose up -d --no-build --pull never subsyncarr`.
+
 ### Using Docker Compose
 
 Create or update your `docker-compose.yaml`:
@@ -446,7 +458,11 @@ applies tuning changes to files still in the queue. Selected paths, engines,
 force mode, and concurrency are set at launch. Blank fields use the configured
 defaults. Scheduled runs keep their configured defaults.
 
-In **Scan specific path**, click **+** beside folders or individual source SRTs.
+In **Scan specific path**, a single configured root opens automatically. Large folders
+show 100 entries at a time. Type in the folder filter to search all its direct
+children or click **Show more**. Click **+** beside folders or individual source SRTs,
+then **Choose engines and settings**. Both this and **Configure full run** open
+the engine selector before scanning.
 You can mix both. Each subtitle runs once, even when its folder is also selected.
 Explicit file selections bypass the folder language filter. Excluded paths and
 generated subtitles remain excluded.

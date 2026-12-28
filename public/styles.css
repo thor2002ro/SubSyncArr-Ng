@@ -1129,6 +1129,20 @@ footer {
   font-size: 14px;
 }
 
+.tree-filter {
+  width: 100%;
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.picker-tree [hidden] {
+  display: none;
+}
+
 .picker-selected {
   flex: 1;
   display: flex;
