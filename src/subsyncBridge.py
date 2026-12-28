@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import ZipFile
 
 
@@ -172,20 +172,56 @@ def publish_vosk(staged, target, files, managed):
     if not target.exists():
         staged.rename(target)
         return
-    for path, digest in files.items():
+    def version(path):
+        stat = path.lstat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    previous = {}
+    for path in [*files, '.verified.json']:
         dest = vosk_file(target, path)
-        if dest.exists() and (not dest.is_file() or (path not in managed and file_digest(dest) != digest)):
+        if not dest.exists():
+            continue
+        previous[path] = version(dest)
+        if not dest.is_file() or (path in files and path not in managed and file_digest(dest) != files[path]):
             raise ValueError(f'Refusing to overwrite an unmanaged Vosk model file at {dest}')
 
-    # Copy only local additions. All verified model files come from the new archive.
-    def skip_managed(directory, names):
-        base = Path(directory).relative_to(target)
-        return [name for name in names if str(base / name) in files or str(base / name) == '.verified.json']
+    # Keep the exchanged directory outside temporary cleanup, even on SIGKILL.
+    recovery = Path(mkdtemp(prefix='.recovered-', dir=target.parent))
+    old = recovery / 'old'
+    staged.rename(old)
+    original = old.stat()
+    try:
+        subprocess.run(['mv', '--exchange', '--no-copy', '-T', str(old), str(target)], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        if os.path.samestat(original, old.stat()):
+            old.rename(staged)
+            recovery.rmdir()
+        raise
 
-    shutil.copytree(target, staged, dirs_exist_ok=True, symlinks=True, ignore=skip_managed)
-    # A single exchange leaves the live path complete even if the worker is killed.
-    # Refuse to fall back to a non-atomic copy on unsupported filesystems.
-    subprocess.run(['mv', '--exchange', '--no-copy', '-T', str(staged), str(target)], check=True)
+    # Move additions from the actual previous directory, including late writes.
+    # A conflict at the new location keeps both versions for manual recovery.
+    def reconcile(directory):
+        for item in directory.iterdir():
+            relative = item.relative_to(old)
+            dest = target / relative
+            if str(relative) in files or str(relative) == '.verified.json':
+                if previous.get(str(relative)) == version(item):
+                    item.unlink()
+            elif not dest.exists() and not dest.is_symlink():
+                subprocess.run(['mv', '--no-clobber', '--no-copy', '-T', str(item), str(dest)], check=True)
+            elif (item.is_dir() and not item.is_symlink()
+                  and dest.is_dir() and not dest.is_symlink()):
+                reconcile(item)
+        if not any(directory.iterdir()):
+            directory.rmdir()
+
+    try:
+        reconcile(old)
+        if not old.exists():
+            recovery.rmdir()
+    finally:
+        if recovery.exists():
+            print(f'Preserved previous Vosk files at {recovery}', file=sys.stderr)
 
 
 def prepare_vosk(lock_path, lang):

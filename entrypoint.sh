@@ -44,21 +44,38 @@ fi
 # Some writable network mounts do not allow ownership changes.
 if ! chown -R node:node /app/data 2>/dev/null; then
   echo "Could not change data ownership. Checking access as node." >&2
-  gosu node sh -ec '
-    db=${DB_PATH:-/app/data/subsyncarr-plus.db}
-    logs=$(dirname "$db")/logs
-    mkdir -p /app/data/subsync "$logs"
-    for dir in /app/data /app/data/subsync "$(dirname "$db")" "$logs"; do
-      probe=$(mktemp "$dir/.write-test.XXXXXXXX")
-      rm "$probe"
-    done
-    for file in "$db" "$db-wal" "$db-shm"; do
-      if [ -e "$file" ]; then test -f "$file" && test -r "$file" && test -w "$file" || exit 1; fi
-    done
-  ' || { echo "Application user cannot write required data or database files" >&2; exit 1; }
-else
-  gosu node mkdir -p /app/data/subsync
 fi
+
+# Ownership alone does not guarantee write access on a mounted filesystem.
+gosu node sh -ec '
+  check_dir() {
+    mkdir -p "$1"
+    probe=$(mktemp "$1/.write-test.XXXXXXXX")
+    rm "$probe"
+  }
+  db=${DB_PATH:-/app/data/subsyncarr-plus.db}
+  db_dir=$(dirname "$db")
+  check_dir /app/data
+  check_dir /app/data/subsync
+  if [ "$db_dir" != /app/data ]; then check_dir "$db_dir"; fi
+  check_dir "$db_dir/logs"
+  for file in "$db" "$db-wal" "$db-shm"; do
+    if [ -e "$file" ] && ! { test -f "$file" && test -r "$file" && test -w "$file"; }; then
+      echo "Database file is not readable and writable by node: $file" >&2
+      exit 1
+    fi
+  done
+  case ",$(printf %s "${INCLUDE_ENGINES:-}" | tr -d "[:space:]")," in
+    ,,|*,subsync,*)
+      assets=/app/data/subsync/assets
+      check_dir "$assets"
+      check_dir "$assets/speech"
+      case "${SUBSYNC_SPEECH_ENGINE:-sphinx}" in
+        vosk|whisper) check_dir "$assets/speech/$SUBSYNC_SPEECH_ENGINE" ;;
+      esac
+      ;;
+  esac
+' || { echo "Application user cannot access required storage" >&2; exit 1; }
 
 gosu node timeout 8 /opt/subsync/bin/python /app/dist/subsyncBridge.py --startup-report 2>/dev/null ||
   echo "Startup diagnostic could not complete" >&2

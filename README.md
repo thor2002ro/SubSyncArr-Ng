@@ -381,8 +381,9 @@ Repairs stage a complete model alongside the live copy, preserve local additions
 publish both files and metadata in one directory exchange. Allow space for the ZIP,
 the live model and the staged copy. The Docker image includes GNU `mv` with `--exchange`
 support. If the filesystem cannot exchange directories, repair stops with the live
-copy intact. Conflicting unmanaged files are left untouched. Interrupted older installs
-with a saved model are preserved in `.recovered-*/old/` under the cache directory.
+copy intact. After the exchange, the installer moves local additions from the previous
+directory without overwriting newer files. If a repair is interrupted or two versions
+conflict, check `.recovered-*/old/` under the cache directory for preserved files.
 Increase the container memory limit before using the multi-gigabyte English models.
 
 For a custom model, place the files and JSON descriptors
@@ -502,9 +503,11 @@ time for first-use asset downloads and queued invocations.
 
 ### Web server and Docker runtime
 
-If a mounted volume refuses ownership changes, the entrypoint checks access as the
-application user. Startup requires writable data, SubSync, database and log directories,
-and read/write access to existing SQLite files. Invalid UID or GID settings still stop startup.
+The entrypoint checks storage access as the application user on every startup, even
+when ownership changes succeed. It tests the data, SubSync, database and log directories
+and checks read/write access to existing SQLite files. With SubSync enabled, it also
+tests the assets and speech directories and the configured Vosk or Whisper cache.
+Invalid UID or GID settings still stop startup.
 
 | Variable           | Image/application default           | Description                                                                                                                                                                         |
 | :----------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
