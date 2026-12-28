@@ -46,7 +46,7 @@ if ! chown -R node:node /app/data 2>/dev/null; then
   echo "Could not change data ownership. Checking access as node." >&2
 fi
 
-subsync_enabled=$(gosu node node -p 'require("/app/dist/config").getEnabledEngines().includes("subsync")')
+subsync_enabled=$(gosu node node -e 'process.stdout.write(String(require("/app/dist/config").getEnabledEngines().includes("subsync")))')
 
 # Ownership alone does not guarantee write access on a mounted filesystem.
 gosu node sh -ec '

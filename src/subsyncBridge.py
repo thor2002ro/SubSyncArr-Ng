@@ -158,6 +158,33 @@ def pending_vosk_marker(recovery, stat):
     return recovery / f'.pending-{stat.st_dev}-{stat.st_ino}'
 
 
+def discard_vosk_file(item, recovery, matches):
+    # Claim the file before checking it. A replacement at the original path
+    # must never be unlinked, including when restoring a conflicting edit.
+    holding = Path(mkdtemp(prefix='.checking-', dir=recovery))
+    claimed = holding / item.name
+    try:
+        item.rename(claimed)
+        before = claimed.lstat()
+        if claimed.is_symlink() or not claimed.is_file() or not matches(claimed):
+            return
+        # A writer may still hold the original inode after the rename.
+        with claimed.open('rb') as source:
+            try:
+                fcntl.fcntl(source, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            except (AttributeError, OSError):
+                return  # Busy or unsupported filesystem. Preserve the file.
+            if claimed.lstat().st_ctime_ns == before.st_ctime_ns:
+                claimed.unlink()
+    finally:
+        if os.path.lexists(claimed):
+            subprocess.run(['mv', '--no-clobber', '--no-copy', '-T', str(claimed), str(item)], check=True)
+        if not any(holding.iterdir()):
+            holding.rmdir()
+        else:
+            print(f'Preserved conflicting Vosk file at {claimed}', file=sys.stderr)
+
+
 def clean_vosk_stage(old):
     # A pending directory can acquire local files after an interrupted exchange.
     marker = old / '.verified.json'
@@ -183,17 +210,14 @@ def clean_vosk_stage(old):
             continue  # Keep local symlinks and their targets.
         if not item.is_file():
             continue
-        before = item.stat()
-        if file_digest(item) != expected or item.lstat().st_ctime_ns != before.st_ctime_ns:
-            continue
-        item.unlink()
+        discard_vosk_file(item, old.parent, lambda candidate: file_digest(candidate) == expected)
         parent = item.parent
         while parent != old and not any(parent.iterdir()):
             parent.rmdir()
             parent = parent.parent
 
-    if raw == json.dumps({'archive': manifest['archive'], 'files': files}).encode() and marker.read_bytes() == raw:
-        marker.unlink()
+    if raw == json.dumps({'archive': manifest['archive'], 'files': files}).encode():
+        discard_vosk_file(marker, old.parent, lambda candidate: candidate.read_bytes() == raw)
     if not any(old.iterdir()):
         old.rmdir()
 
@@ -201,15 +225,18 @@ def clean_vosk_stage(old):
 def clean_vosk_installs(directory):
     # Only the unpublished staging directory matches the recorded identity.
     for recovery in directory.glob('.recovered-????????'):
-        old = recovery / 'old'
-        if recovery.is_symlink() or old.is_symlink() or not old.is_dir():
-            continue
-        pending = pending_vosk_marker(recovery, old.stat())
-        if pending.is_file():
-            clean_vosk_stage(old)
-            pending.unlink()
-            if not any(recovery.iterdir()):
-                recovery.rmdir()
+        try:
+            old = recovery / 'old'
+            if recovery.is_symlink() or old.is_symlink() or not old.is_dir():
+                continue
+            pending = pending_vosk_marker(recovery, old.stat())
+            if pending.is_file():
+                clean_vosk_stage(old)
+                pending.unlink()
+                if not any(recovery.iterdir()):
+                    recovery.rmdir()
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(f'Could not clean Vosk recovery {recovery}: {error}', file=sys.stderr)
 
     for scratch in directory.glob('.install-????????'):
         if scratch.is_symlink() or not (scratch / '.vosk-install').is_file():

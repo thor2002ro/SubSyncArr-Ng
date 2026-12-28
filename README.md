@@ -386,7 +386,10 @@ directory without overwriting newer files. If a repair is interrupted or two ver
 conflict, check `.recovered-*/old/` under the cache directory for preserved files.
 On the next Vosk preparation, cleanup identifies unpublished copies by
 their staging marker and directory identity. It removes only model files matching
-the pinned manifest and preserves local additions and edits. Older unmarked recovery directories
+the pinned manifest and preserves local additions and edits. Busy files and files
+on mounts without read lease support are retained. Cleanup errors are logged
+and do not prevent loading a healthy model. After an interrupted cleanup or a
+conflict, also check `.recovered-*/.checking-*/`. Older unmarked recovery directories
 are left intact for manual review.
 Increase the container memory limit before using the multi-gigabyte English models.
 
