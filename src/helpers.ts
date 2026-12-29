@@ -30,6 +30,7 @@ export interface ProcessingResult {
   stderr?: string;
   skipped?: boolean;
   unsupported?: boolean;
+  repaired?: boolean;
   translation?: { success: boolean; message: string; skipped?: boolean };
 }
 

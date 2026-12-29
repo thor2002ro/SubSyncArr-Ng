@@ -191,7 +191,8 @@ export async function generateSubsyncSubtitles(
     tempDir = await mkdtemp(join(dirname(outputPath), '.subsync-'));
     const tempOutput = join(tempDir, 'output.subsync.srt');
 
-    return await withUtf8Subtitle(srtPath, onLog, async (inputPath) => {
+    return await withUtf8Subtitle(srtPath, onLog, async (inputPath, repaired) => {
+      if (repaired) replacement = null;
       const args = [
         '--cli',
         '--engine',
@@ -247,6 +248,7 @@ export async function generateSubsyncSubtitles(
       }
       return {
         success: true,
+        repaired,
         message: `Successfully processed: ${outputPath}`,
         translation: await translate(true),
         stdout: stdout || undefined,

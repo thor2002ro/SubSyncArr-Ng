@@ -51,7 +51,7 @@ export async function runSyncEngine(
         ]);
       }
     }
-    return await withUtf8Subtitle(srtPath, onLog, async (inputPath) => {
+    return await withUtf8Subtitle(srtPath, onLog, async (inputPath, repaired) => {
       const command = makeCommand(inputPath, staged, audio);
       console.log(`${new Date().toLocaleString()} Processing: ${command.file} ${JSON.stringify(command.args)}`);
       const { stdout, stderr } = await execPromise(command.file, remainingTimeout(deadline), onLog, command.args);
@@ -63,6 +63,7 @@ export async function runSyncEngine(
       }
       return {
         success: true,
+        repaired,
         message: `Successfully processed: ${outputPath}`,
         stdout: stdout || undefined,
         stderr: stderr || undefined,

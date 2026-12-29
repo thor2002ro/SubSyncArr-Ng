@@ -308,6 +308,7 @@ export class ProcessingEngine extends EventEmitter {
         ? translationPath(srtPath, getSuffixConfig().subsync, String(target))
         : undefined;
     let resumeReplacement = false;
+    let repaired = false;
     const fallback = !!snapshot.attempts || runSetting('fallback') === true;
     let satisfied = false;
     const preview = this.previewRows;
@@ -429,7 +430,7 @@ export class ProcessingEngine extends EventEmitter {
         if (skip && fallback) satisfied = true;
         preview.push({
           path: srtPath,
-          action: `${prefix || (fallback ? 'Fallback order · ' : '')}${engine}${tuning}: ${action} ${output}${translate}${this.replaceOriginalSubtitle && (!skip || translation?.pending) ? ' · replace original on success' : ''}`,
+          action: `${prefix || (fallback ? 'Fallback order · ' : '')}${engine}${tuning}: ${action} ${output}${translate}${this.replaceOriginalSubtitle && (!skip || translation?.pending) ? ' · replace original on success unless empty cues are removed' : ''}`,
         });
         continue;
       }
@@ -440,7 +441,8 @@ export class ProcessingEngine extends EventEmitter {
 
       const startTime = Date.now();
 
-      const onEngineLog = (chunk: string) => {
+      const onEngineLog = (chunk: string, event?: 'repair') => {
+        if (event === 'repair') this.log(`[${prefix}${engine}] ${chunk}`);
         const clean = chunk.replace(/\r/g, '\n');
         const lines = clean.split('\n').filter((l) => l.trim().length > 0);
         for (const line of lines) {
@@ -491,6 +493,7 @@ export class ProcessingEngine extends EventEmitter {
         );
         currentSignal()?.throwIfAborted();
         const duration = Date.now() - startTime;
+        if (result.repaired) repaired = true;
         if (!result.skipped || (result.translation && !result.translation.skipped))
           this.workers.get(srtPath)!.duration += duration;
 
@@ -508,7 +511,7 @@ export class ProcessingEngine extends EventEmitter {
         if (!result.skipped && !result.success) failed = true;
 
         // Record success in processed_files with dual fingerprint (video + srt)
-        if (result.success && !result.unsupported && this.stateManager && !this.replaceOriginalSubtitle) {
+        if (result.success && !result.unsupported && this.stateManager && (!this.replaceOriginalSubtitle || repaired)) {
           this.stateManager.markProcessed(
             srtPath,
             engine,
@@ -574,7 +577,7 @@ export class ProcessingEngine extends EventEmitter {
       this.appendFileLog(srtPath, message);
       this.emit('file:failed', { srtPath });
     } else if (anyEngineSucceeded || translated || resumeReplacement) {
-      if ((anyEngineSucceeded || resumeReplacement) && this.replaceOriginalSubtitle) {
+      if ((anyEngineSucceeded || resumeReplacement) && this.replaceOriginalSubtitle && !repaired) {
         const engine = this.enabledEngines[0];
         const suffixConfig = getSuffixConfig();
         const suffix = suffixConfig[engine as keyof typeof suffixConfig] || engine;

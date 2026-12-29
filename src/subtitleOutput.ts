@@ -11,24 +11,41 @@ function milliseconds(value: string): number {
   return ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction;
 }
 
+const cueSeparator = /\r?\n(?:[ \t]*\r?\n)+/;
+
+function parseCue(cue: string) {
+  const [number, timing = '', ...text] = cue.split(/\r?\n/);
+  const [start, end, extra] = timing.trim().split(/\s+-->\s+/);
+  const from = milliseconds(start);
+  const to = milliseconds(end);
+  const valid = /^\d+$/.test(number.trim()) && extra === undefined && from < to && !cue.includes('\0');
+  return { number: number.trim(), from, to, valid, text };
+}
+
+export function removeEmptyCues(source: string) {
+  const removed: string[] = [];
+  const kept = source
+    .trim()
+    .split(cueSeparator)
+    .filter((cue) => {
+      const { number, valid, text } = parseCue(cue);
+      if (!valid || text.join('').trim()) return true;
+      removed.push(number);
+      return false;
+    });
+  if (!removed.length) return { subtitle: source, removed };
+  if (!kept.length) throw new Error('All SRT cues are empty. Original subtitle preserved.');
+  const newline = source.includes('\r\n') ? '\r\n' : '\n';
+  const subtitle = kept.map((cue, i) => cue.replace(/^\s*\d+/, String(i + 1))).join(newline + newline) + newline;
+  return { subtitle, removed };
+}
+
 export function validateSrt(path: string) {
   if (!lstatSync(path).isFile()) throw new Error('Expected a regular subtitle file');
-  const cues = readFileSync(path, 'utf8')
-    .trim()
-    .split(/\r?\n(?:[ \t]*\r?\n)+/);
+  const cues = readFileSync(path, 'utf8').trim().split(cueSeparator);
   return cues.map((cue, index) => {
-    const [number, timing = '', ...text] = cue.split(/\r?\n/);
-    const [start, end, extra] = timing.trim().split(/\s+-->\s+/);
-    const from = milliseconds(start);
-    const to = milliseconds(end);
-    if (
-      !/^\d+$/.test(number.trim()) ||
-      extra !== undefined ||
-      !(from < to) ||
-      !text.join('').trim() ||
-      text.some((line) => /^\s*\d+:\d+:\d+.*-->/.test(line)) ||
-      cue.includes('\0')
-    ) {
+    const { from, to, valid, text } = parseCue(cue);
+    if (!valid || !text.join('').trim() || text.some((line) => /^\s*\d+:\d+:\d+.*-->/.test(line))) {
       throw new Error(`Invalid SRT cue ${index + 1} in ${path}`);
     }
     return { from, to };
