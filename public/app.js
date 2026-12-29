@@ -962,7 +962,7 @@ class SubsyncarrPlusClient {
       settings[input.name] =
         input.dataset.type === 'boolean'
           ? input.value === 'true'
-          : input.type === 'number'
+          : input.type === 'number' || input.name.endsWith('Delay')
             ? Number(input.value)
             : input.value;
     }
@@ -1168,6 +1168,12 @@ class SubsyncarrPlusClient {
                 control.add(new Option(choice === 'true' ? 'Yes' : choice === 'false' ? 'No' : choice, choice));
               }
             }
+          } else if (name.endsWith('Delay')) {
+            // Number inputs can discard a leading plus sign.
+            control.type = 'text';
+            control.pattern = '(?:[+]|-)?(?:[0-4]?[0-9]{1,3}|5000)';
+            control.placeholder = 'Default, +250 or -250';
+            control.title = `Whole milliseconds from ${min} to +${max}`;
           } else {
             control.type = type === 'language' ? 'text' : 'number';
             control.placeholder = 'Configured default';
@@ -1711,6 +1717,11 @@ class SubsyncarrPlusClient {
     if (info.encoding) lines.push(info.encoding + ' to UTF-8');
     if (info.confidence)
       lines.push(info.confidence + ' confidence · correlation ' + info.correlation + ' · ' + info.points + ' points');
+    if (info.delayMs != null) lines.push('Delay ' + info.delayMs + ' ms · ' + info.delaySource);
+    if (info.residualBeforeMs != null)
+      lines.push(
+        `Estimated speech gap ${info.residualBeforeMs} → ${info.residualAfterMs} ms (${info.onsetMatches} matches)`,
+      );
     if (info.offsetMs != null)
       lines.push(
         'Initial shift ' + info.offsetMs + ' ms · max shift ' + info.maxShiftMs + ' ms · drift ' + info.driftMs + ' ms',

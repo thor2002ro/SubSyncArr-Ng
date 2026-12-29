@@ -1,9 +1,9 @@
 import { Diagnostics, SubtitleInputError } from './subtitleAnalysis';
 import { standaloneHistory, translationPath, TranslationRecord } from './translationHistory';
 import { computeSrtFingerprint } from './fingerprint';
-import { currentSignal, runSetting, speechBackend } from './runSettings';
+import { currentSignal, defaultVoskModel, runSetting, speechBackend } from './runSettings';
 import { selectAudio, subtitleLanguage } from './audioTrack';
-import { publishSubtitle } from './subtitleOutput';
+import { adjustTiming, publishSubtitle } from './subtitleOutput';
 import { mkdtemp, rm } from 'fs/promises';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
@@ -163,7 +163,7 @@ export async function generateSubsyncSubtitles(
           throw new Error(`SUBSYNC_REF_LANG is unsupported by SubSync: ${process.env.SUBSYNC_REF_LANG}`);
         }
         const speechEngine = speechBackend(runSetting('speechEngine'));
-        if (!['sphinx', 'vosk', 'whisper'].includes(speechEngine)) {
+        if (speechEngine !== 'sphinx' && speechEngine !== 'vosk' && speechEngine !== 'whisper') {
           throw new Error('SUBSYNC_SPEECH_ENGINE must be sphinx, vosk, or whisper');
         }
         const jobs = String(runSetting('subJobs') ?? (process.env.SUBSYNC_JOBS || '1'));
@@ -186,18 +186,32 @@ export async function generateSubsyncSubtitles(
         }
         const lockPath = process.env.SUBSYNC_LOCK_PATH || join(homedir(), '.config', 'subsync', '.subsyncarr.lock');
         releaseStartup = await reserveStartup(lockPath, deadline);
-        if (!refLang || (!refStream && runSetting('autoAudio'))) {
+        if (!refLang || !refStream) {
+          const matchLanguage = runSetting('autoAudio') ?? !refLang;
           const track = await selectAudio(
             videoPath,
-            runSetting('autoAudio') === false ? undefined : refLang || subLang,
+            matchLanguage ? refLang || subLang : speechEngine === 'vosk' ? refLang : undefined,
             remainingTimeout(deadline),
             refStream,
-          );
-          refStream = String(track.index + 1);
-          refLang ||= track.language || undefined;
+            refLang && !matchLanguage ? 'first' : 'supported',
+            speechEngine === 'vosk' ? String(model ?? defaultVoskModel()) : undefined,
+          ).catch((error) => {
+            if (!refLang || matchLanguage || currentSignal()?.aborted) throw error;
+            onLog?.('Audio probe unavailable. Using the first audio stream.\n');
+          });
+          if (track) {
+            refStream = String(track.index + 1);
+            if (refLang && track.language && refLang !== track.language) {
+              const selected = matchLanguage || track.modelFallback ? track.language : refLang;
+              onLog?.(`Audio metadata is ${track.language}, configured language is ${refLang}. Using ${selected}.\n`);
+              refLang = selected;
+            } else {
+              refLang ||= track.language || undefined;
+            }
+            onLog?.(`Selected audio stream ${refStream} (${refLang ?? 'unknown'})`);
+          }
           if (!refLang)
             throw new Error('Cannot determine a supported audio language from metadata; set SUBSYNC_REF_LANG');
-          onLog?.(`Selected audio stream ${refStream} (${refLang})`);
         }
 
         tempDir = await mkdtemp(join(dirname(outputPath), '.subsync-'));
@@ -249,6 +263,7 @@ export async function generateSubsyncSubtitles(
         if (!isNonEmptyFile(tempOutput)) {
           throw Object.assign(new Error('SubSync did not produce a non-empty subtitle file'), { stdout, stderr });
         }
+        await adjustTiming(tempOutput, videoPath, speechEngine, deadline, diagnostics, onLog, refStream);
         if (
           !publishSubtitle(tempOutput, outputPath, inputPath, deadline, {
             info: diagnostics,

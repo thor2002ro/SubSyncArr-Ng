@@ -31,5 +31,6 @@ export async function generateAlassSubtitles(
       return { file: 'alass', args: [audio ?? videoPath, inputPath, staged, ...args] };
     },
     videoPath,
+    'alass',
   );
 }

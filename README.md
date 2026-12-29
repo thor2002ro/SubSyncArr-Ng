@@ -73,7 +73,7 @@ No single subtitle synchronization algorithm works perfectly for every scenario 
 - **Engine selection**: All four engines are enabled by default (`INCLUDE_ENGINES=ffsubsync,autosubsync,alass,subsync`). Set `INCLUDE_ENGINES=subsync` to use it alone, or specify a subset to choose engines explicitly.
 - **Languages**: Subtitle language comes from the filename (`movie.en.srt`, `movie.ron.forced.srt`) or `SUBSYNC_SUB_LANG`. Reference language comes from the selected audio stream's metadata or `SUBSYNC_REF_LANG`. Set the latter when audio metadata is missing or wrong. These settings accept upstream's two- or three-letter language codes, for example `en` / `eng`.
 - **Language compatibility**: Common ISO aliases are normalized to upstream's model keys (`ron` → `rum`, `deu` → `ger`, `fra` → `fre`). Explicit unsupported language overrides fail clearly. The fork's language table and available assets limit support; selecting a speech backend does not add missing language entries.
-- **Audio selection**: SubSync prefers an audio stream matching the subtitle language when probing metadata and otherwise uses the first audio stream. `SUBSYNC_REF_STREAM` selects an explicit **1-based absolute container stream number**, counting video and other streams too. Without `SUBSYNC_REF_LANG`, ffprobe reads that stream's language and normalizes it to the upstream model key. Missing or unsupported metadata fails with instructions to set `SUBSYNC_REF_LANG`. This override sets the language of the selected stream; it does not choose a different audio track.
+- **Audio selection**: SubSync prefers dialogue matching the requested language. When it needs to infer the language, it prefers tracks with supported language tags over untagged tracks, favoring the default among supported tracks. `SUBSYNC_REF_STREAM` selects an explicit **1-based absolute container stream number**, counting video and other streams too. Without `SUBSYNC_REF_LANG`, ffprobe reads that stream's language and normalizes it to the upstream model key. Missing or unsupported metadata fails with instructions to set `SUBSYNC_REF_LANG`. With **Match audio to subtitle language** enabled and no explicit stream, the configured reference language is a preference. If SubSync falls back to dialogue in another supported language, it uses that track's language for recognition and logs the mismatch. To override incorrect metadata, set both the stream and language or disable automatic matching.
 - **PocketSphinx models and dictionaries**: Downloaded automatically on first use. The Docker build copies the local configuration template from `assets/subsync/config.py.template`, based on the pinned SubSync source with its asset URL changed to the original project's catalog because the fork's URL returns 404. Its license is included in `assets/subsync/LICENSE.txt`. Internet access is needed for uncached assets; missing languages/models/dictionaries fail with engine logs. Docker persists this cache at `/app/data/subsync`, covered by the existing `/app/data` volume. Allow time for downloads within `SYNC_ENGINE_TIMEOUT_MS`.
 - **Concurrency and timeout**: `MAX_CONCURRENT_SYNC_TASKS` controls concurrent subtitle files for SubSync too; `SUBSYNC_JOBS=1` separately limits each process's internal decoder workers. The app waits for each starting process to confirm its assets are ready before launching another SubSync process. If a model or dictionary is missing, further launches wait for its download to finish; alignment then runs concurrently under a shared cache read lock. Whisper model installation uses a separate lock so it can proceed during active alignments. Other missing assets require exclusive access to the shared cache. The engine timeout includes startup queueing, metadata probing and lock waiting. A timeout releases the lock automatically.
 - **Speech backend**: The Docker image bundles PocketSphinx (`sphinx`), Vosk, and Whisper. PocketSphinx remains the default. Vosk and Whisper use local models. [Speech model and GPU setup](#vosk-and-whisper-models).
@@ -316,8 +316,8 @@ when that copy has been consumed by replacement or an external tool.
 | `SUBSYNC_WHISPER_MODEL` | `large-v3-turbo-q5_0` | Default Whisper model for scheduled runs and the WebUI on CPU and Vulkan. |
 | `SUBSYNC_WHISPER_GPU` | `1` | Whisper automatically uses available Vulkan hardware. Set to `0` to force CPU. |
 | `SUBSYNC_SUB_LANG`      | _(automatic)_                        | Subtitle language override. Otherwise inferred from the original filename, with upstream detection used when no tag is available. Accepts supported two-/three-letter aliases, e.g. `en`, `eng`, `ron`.               |
-| `SUBSYNC_REF_LANG`      | _(audio metadata)_                   | Audio language override. Set it when metadata is missing or unsupported. It describes the selected stream's language; use `SUBSYNC_REF_STREAM` to select a different stream.                                          |
-| `SUBSYNC_REF_STREAM`    | _(match or first audio)_               | Positive **1-based absolute container stream number**, including video and other streams. For example, a video stream followed by an audio stream makes that audio stream number `2`.                                 |
+| `SUBSYNC_REF_LANG`      | _(audio metadata)_                   | Reference language override. With automatic matching enabled, set `SUBSYNC_REF_STREAM` too to force a language despite conflicting metadata.                                          |
+| `SUBSYNC_REF_STREAM`    | _(automatic selection)_               | Positive **1-based absolute container stream number**, including video and other streams. For example, a video stream followed by an audio stream makes that audio stream number `2`.                                 |
 | `SUBSYNC_PYTHON`        | `/opt/subsync/bin/python`            | Interpreter containing the pinned SubSync fork. Runs the bundled bridge, which coordinates concurrent cache readers and missing-asset downloads. Set this to your SubSync venv's Python for a non-Docker install.     |
 | `SUBSYNC_JOBS`          | `1`                                  | Positive integer limiting internal decoder workers per process. File concurrency follows `MAX_CONCURRENT_SYNC_TASKS`.                                                                                                 |
 | `SUBSYNC_FFPROBE_PATH`  | `/usr/bin/ffprobe`                   | Direct metadata-probe executable. Its invocation bypasses the image's PATH wrapper so timeout handling reaches the probe process.                                                                                     |
@@ -380,7 +380,13 @@ stream or the reference language override. The [catalog](src/voskModels.json) co
 English defaults to `en-us-0.22-lgraph`. Choose `small-en-us-0.15` for the previous English
 default. Automatic selection ignores the exact old generated descriptor pointing to
 `./vosk-model-small-en-us-0.15` and leaves it on disk. Other custom descriptors take priority
-in automatic mode. A mismatched explicit model fails that attempt. Languages outside the
+in automatic mode. When selecting audio automatically, Vosk prefers dialogue
+tracks with a catalog model or an installed custom model. Pinning a model
+prefers tracks in that model's language even with a configured reference
+language. Relative model paths resolve from the descriptor directory. Custom
+models need a nonempty acoustic model, feature configuration and decoding
+graph in the standard or legacy layout. Explicit stream selections take
+priority. If no compatible track is available, a mismatched model fails that attempt. Languages outside the
 catalog require a custom descriptor or a different speech backend.
 
 The installer checks the ZIP and the complete list of extracted file hashes against
@@ -449,6 +455,37 @@ controlled separately by `MAX_CONCURRENT_SYNC_TASKS` or the run settings.
 3. Run a sync and check the engine log. A line such as `using Vulkan0 backend`
    confirms Vulkan was selected. Check the device name in the same log to
    confirm it is your GPU. If Whisper reports `no GPU found`, it runs on CPU.
+
+### Subtitle timing
+
+In **Run settings**, enter a delay from −5000 to +5000 ms under each engine.
+Enter `+250` or `250` to show subtitles 250 ms later, or `-250` to show them 250 ms earlier. SubSync has separate Whisper, Vosk and
+PocketSphinx delays. Retry attempts can override both delay and calibration.
+An explicit delay (including zero) takes priority over automatic correction.
+Use **Force run** to regenerate existing results after changing these settings.
+
+For ffsubsync, ALASS and autosubsync, the engine and calibration use the
+same audio track. Automatic selection excludes tracks flagged as commentary
+when other audio is available. Among eligible tracks the app prefers a
+language match when enabled, then the default track, then the first track. Multi-track files and files with a delayed audio start use a
+temporary mono FLAC reference that preserves timing. For ffsubsync, the
+reference also includes supported embedded text subtitles. Allow extra processing
+time and disk space beside the subtitle.
+
+Whisper keeps its sync timestamps by default. Set **Auto-calibrate** to **Yes** to enable speech calibration for Whisper. Other engines enable it by default.
+
+Calibration compares cue starts after pauses with WebRTC voice activity
+in up to five minutes of reference audio near the first cue. It uses the median
+gap when at least half the sampled cues have unambiguous matches within
+±750 ms, and at least six matches representing 70% or more of the pairs fall
+within 150 ms of the median. If calibration
+is off or inconclusive, a blank delay leaves timestamps unchanged.
+
+File details and JSON reports show the applied delay and, when available,
+the estimated speech gap before and after the shift. The latter is calculated
+from the same matches. Music, dubbing and overlapping speech can mislead
+the detector. A single shift preserves cue durations and spacing, stops at
+zero for the earliest cue and carries over to translations.
 
 ### Temporary run settings
 

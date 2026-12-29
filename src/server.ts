@@ -283,6 +283,11 @@ export class SubsyncarrPlusServer {
         'points',
         'correlation',
         'offsetMs',
+        'delayMs',
+        'delaySource',
+        'residualBeforeMs',
+        'residualAfterMs',
+        'onsetMatches',
         'driftMs',
         'maxShiftMs',
       ];

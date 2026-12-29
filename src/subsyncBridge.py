@@ -115,10 +115,40 @@ def install_whisper(target, url, checksum):
         archive.rename(target)
 
 
-def vosk_spec(lang):
-    from subsync import config
+def vosk_signature(target):
+    files = {}
+    for path in sorted(target.rglob('*')):
+        if path.is_symlink():
+            return None  # Linked directories can change outside this tree.
+        stat = path.stat()
+        files[str(path)] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return vosk_manifest_digest(files)
 
-    speech_dir = Path(config.assetdir) / 'speech'
+
+def check_vosk_layout(directory):
+    def present(path):
+        return path.is_file() and path.stat().st_size > 0
+
+    # Vosk supports both the original flat layout and split am/conf/graph trees.
+    for acoustic, config, graph in [
+        ('am/final.mdl', 'conf', 'graph'), ('final.mdl', '', ''),
+    ]:
+        if not present(directory / acoustic):
+            continue
+        if config and not present(directory / config / 'model.conf'):
+            continue
+        if not any(present(directory / config / f) for f in ('mfcc.conf', 'fbank.conf')):
+            continue
+        if present(directory / graph / 'HCLG.fst') or all(
+                present(directory / graph / f) for f in ('HCLr.fst', 'Gr.fst', 'disambig_tid.int')):
+            return
+    raise ValueError(f'Incomplete custom Vosk model at {directory}')
+
+
+def vosk_spec(lang, speech_dir=None):
+    if speech_dir is None:
+        from subsync import config
+        speech_dir = Path(config.assetdir) / 'speech'
     selected = os.environ.get('SUBSYNC_VOSK_MODEL') or 'auto'
     if selected == 'auto':
         descriptor = speech_dir / f'{lang}.vosk.speech'
@@ -126,8 +156,14 @@ def vosk_spec(lang):
             metadata = json.loads(descriptor.read_text(encoding='utf8'))
             # Preserve custom descriptors but upgrade the old generated English default.
             if lang != 'eng' or metadata != {'vosk': {'model': './vosk-model-small-en-us-0.15'}}:
-                model = metadata.get('vosk', {}).get('model') or metadata.get('dir') or descriptor.name
-                return 'custom/' + Path(model).name, None
+                if not isinstance(metadata, dict) or not isinstance(metadata.get('vosk', {}), dict):
+                    raise ValueError(f'Invalid Vosk descriptor: {descriptor}')
+                model = metadata.get('vosk', {}).get('model') or metadata.get('dir')
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f'Missing Vosk model path: {descriptor}')
+                target = (speech_dir / model).resolve()
+                check_vosk_layout(target)
+                return 'custom/' + target.name, target
         selected = VOSK['defaults'].get(lang)
         if not selected:
             raise ValueError(f'No automatic Vosk model for {lang}. Supply speech/{lang}.vosk.speech')
@@ -422,7 +458,7 @@ def publish_vosk(staged, target, files, managed, lock):
 
 def prepare_vosk(lock_path, lang):
     name, target = vosk_spec(lang)
-    if target is None:
+    if name.startswith('custom/'):
         return name
     model = VOSK['models'][name]
     checksum = model['sha256']
@@ -470,8 +506,10 @@ def prepare_vosk(lock_path, lang):
 
 def load_vosk(lang, load_custom):
     name, target = vosk_spec(lang)
-    if target is None:
-        return load_custom(lang)
+    if name.startswith('custom/'):
+        metadata = load_custom(lang)
+        metadata.setdefault('vosk', {})['model'] = str(target)
+        return metadata
     print(f'Vosk model: {name}', file=sys.stderr, flush=True)
     return {'engine': 'vosk', 'vosk': {'model': str(target)}}
 
@@ -628,6 +666,28 @@ def translate_srt(source, destination, target, provider):
 
 def main():
     args = sys.argv[1:]
+    if args[0] == '--check-vosk-model':
+        import ctypes
+        lib = ctypes.CDLL('libvosk.so')
+        lib.vosk_model_new.restype = ctypes.c_void_p
+        lib.vosk_model_free.argtypes = [ctypes.c_void_p]
+        model = lib.vosk_model_new(os.fsencode(args[1]))
+        if not model:
+            return 1
+        lib.vosk_model_free(model)
+        return 0
+    if args[0] == '--vosk-languages':
+        speech_dir = Path(args[1])
+        os.environ['SUBSYNC_VOSK_MODEL'] = args[2]
+        models = {}
+        for lang in args[3:]:
+            try:
+                name, target = vosk_spec(lang, speech_dir)
+                models[lang] = [str(target), vosk_signature(target)] if name.startswith('custom/') else None
+            except (OSError, ValueError, RuntimeError):
+                continue
+        print(json.dumps(models))
+        return 0
     if args[0] == '--translate-srt':
         try:
             translate_srt(*args[1:])

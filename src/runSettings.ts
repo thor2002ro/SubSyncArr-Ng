@@ -62,6 +62,7 @@ export const RUN_FIELDS = {
     ['repairInvisible', 'Clean invisible characters (default Yes)', 'boolean'],
   ],
   general: [
+    ['calibrate', 'Auto-calibrate from speech when delay is blank (default No for Whisper, Yes otherwise)', 'boolean'],
     ['retry', 'Retry engines paused after failures', 'boolean'],
     ['fallback', 'Try engines in order until one succeeds', 'boolean'],
     ['autoAudio', 'Match audio to subtitle language', 'boolean'],
@@ -71,19 +72,25 @@ export const RUN_FIELDS = {
     ['timeout', 'Engine timeout (seconds)', 'integer', 1, 86400],
   ],
   ffsubsync: [
+    ['ffsubsyncDelay', 'Delay in ms (+ later, fallback 0)', 'integer', -5000, 5000],
     ['ffMaxOffset', 'Maximum offset (seconds)', 'number', 0, 86400],
     ['ffGss', 'Golden-section search', 'boolean'],
   ],
   autosubsync: [
+    ['autosubsyncDelay', 'Delay in ms (+ later, fallback 0)', 'integer', -5000, 5000],
     ['autoJobs', 'Workers', 'integer', 1, 32],
     ['autoMaxShift', 'Maximum shift (seconds)', 'number', 0, 86400],
     ['autoSkipForced', 'Skip forced subtitles', 'boolean'],
   ],
   alass: [
+    ['alassDelay', 'Delay in ms (+ later, fallback 0)', 'integer', -5000, 5000],
     ['alassSplitPenalty', 'Split penalty', 'number', 0, 1000],
     ['alassNoSplit', 'Disable splitting', 'boolean'],
   ],
   subsync: [
+    ['whisperDelay', 'Whisper Delay in ms (+ later, default 0)', 'integer', -5000, 5000],
+    ['voskDelay', 'Vosk Delay in ms (+ later, fallback 0)', 'integer', -5000, 5000],
+    ['sphinxDelay', 'PocketSphinx Delay in ms (+ later, fallback 0)', 'integer', -5000, 5000],
     ['minCorrelation', 'Minimum correlation (default 0.90)', 'number', 0, 1],
     ['minPoints', 'Minimum matching points (default 3)', 'integer', 0, 1000000],
     ['subJobs', 'Workers', 'integer', 1, 32],
@@ -113,6 +120,7 @@ export const ATTEMPT_FIELDS = Object.fromEntries(
       'timeout',
       'autoAudio',
       'maxShift',
+      'calibrate',
       ...RUN_FIELDS[engine].map(([key]) => key).filter((key) => key !== 'translateTo'),
     ],
   ]),

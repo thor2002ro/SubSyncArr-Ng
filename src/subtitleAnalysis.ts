@@ -18,6 +18,11 @@ export interface Diagnostics {
   points?: number;
   confidence?: string;
   offsetMs?: number;
+  delayMs?: number;
+  delaySource?: string;
+  residualBeforeMs?: number;
+  residualAfterMs?: number;
+  onsetMatches?: number;
   maxShiftMs?: number;
   driftMs?: number;
 }
@@ -42,7 +47,7 @@ function visibleText(content: string) {
     .trim();
 }
 
-function readCue(cue: string, index: number, path: string, allowEmpty: boolean, original = cue) {
+function readCue(cue: string, index: number, path: string, mode: 'input' | 'validation', original = cue) {
   const [number, timing = '', ...text] = cue.split(/\r?\n/);
   const [start, end, extra] = timing.trim().split(/\s+-->\s+/);
   const from = milliseconds(start);
@@ -50,7 +55,8 @@ function readCue(cue: string, index: number, path: string, allowEmpty: boolean, 
   const content = text.join('\n').trim();
   function invalid(reason: string): never {
     const excerpt = original.slice(0, 180).replace(/\s+/g, ' ');
-    throw new SubtitleInputError(
+    const CueError = mode === 'input' ? SubtitleInputError : Error;
+    throw new CueError(
       `Invalid SRT cue ${original.split('\n')[0].trim().match(/^\d+$/)?.[0] ?? index + 1} in ${path}: ${reason} · ${excerpt}`,
     );
   }
@@ -59,7 +65,7 @@ function readCue(cue: string, index: number, path: string, allowEmpty: boolean, 
   if (extra !== undefined || !Number.isFinite(from) || !Number.isFinite(to)) invalid('invalid timestamp');
   if (from >= to) invalid('end must be after start');
   if (text.some((line) => /^\s*\d+:\d+:\d+.*-->/.test(line))) invalid('missing cue separator');
-  if (!allowEmpty && !visibleText(content)) invalid('missing subtitle text');
+  if (mode === 'validation' && !visibleText(content)) invalid('missing subtitle text');
   return { from, to, content, number: number.trim(), timing };
 }
 
@@ -68,7 +74,7 @@ export function validatedTimings(source: string, path: string) {
     .trim()
     .split(separator)
     .map((cue, index) => {
-      const { from, to } = readCue(cue, index, path, false);
+      const { from, to } = readCue(cue, index, path, 'validation');
       return { from, to };
     });
 }
@@ -168,7 +174,7 @@ export function analyzeSubtitle(source: string, path: string, info: Diagnostics)
         lines[1] = fixed;
       }
     }
-    const cue = readCue(lines.join('\n'), index, path, true, block);
+    const cue = readCue(lines.join('\n'), index, path, 'input', block);
     const plain = visibleText(cue.content);
     if (!plain) {
       if (!empty) throw new SubtitleInputError(`Invalid SRT cue ${id} in ${path}: empty text · ${cue.timing}`);

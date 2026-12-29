@@ -38,5 +38,6 @@ export async function generateAutosubsyncSubtitles(
       ],
     }),
     videoPath,
+    'autosubsync',
   );
 }
