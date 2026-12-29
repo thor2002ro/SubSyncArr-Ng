@@ -25,9 +25,10 @@ const FILE_RESULT_COLUMNS = `
 `;
 
 const RUN_COLUMNS = `id, start_time, end_time, total_files, completed, skipped, failed,
-  total_engines, completed_engines, status, json_extract(settings,'$.force') AS forced, '' AS logs`;
+  total_engines, completed_engines, status, json_extract(settings,'$.force') AS forced, json_extract(settings,'$.mode') AS mode, '' AS logs`;
 
 export interface Run {
+  mode?: RunSettings['mode'] | null;
   id: string;
   start_time: number;
   end_time: number | null;

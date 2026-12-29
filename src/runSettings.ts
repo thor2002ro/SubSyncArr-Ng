@@ -56,6 +56,11 @@ export function defaultWhisperModel() {
 }
 
 export const RUN_FIELDS = {
+  repairs: [
+    ['repairEmpty', 'Remove empty and formatting-only cues (default Yes)', 'boolean'],
+    ['repairFormat', 'Fix timestamps, numbering and missing separators (default Yes)', 'boolean'],
+    ['repairInvisible', 'Clean invisible characters (default Yes)', 'boolean'],
+  ],
   general: [
     ['retry', 'Retry engines paused after failures', 'boolean'],
     ['fallback', 'Try engines in order until one succeeds', 'boolean'],
@@ -79,6 +84,8 @@ export const RUN_FIELDS = {
     ['alassNoSplit', 'Disable splitting', 'boolean'],
   ],
   subsync: [
+    ['minCorrelation', 'Minimum correlation (default 0.90)', 'number', 0, 1],
+    ['minPoints', 'Minimum matching points (default 3)', 'integer', 0, 1000000],
     ['subJobs', 'Workers', 'integer', 1, 32],
     ['refStream', 'Reference stream (1-based)', 'integer', 1, 65535],
     ['refLanguage', 'Reference language', 'language'],
@@ -97,7 +104,7 @@ export interface Attempt {
   engine: string;
   settings: Tuning;
 }
-export type RunSettings = Tuning & { engines?: string[]; attempts?: Attempt[] };
+export type RunSettings = Tuning & { mode?: 'health' | 'repair'; engines?: string[]; attempts?: Attempt[] };
 export const MAX_ATTEMPTS = 16;
 export const ATTEMPT_FIELDS = Object.fromEntries(
   DEFAULT_ENGINES.map((engine) => [
@@ -169,6 +176,10 @@ export function parseRunSettings(input: unknown): RunSettings {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid run settings');
   const settings: RunSettings = {};
   for (const [key, value] of Object.entries(input)) {
+    if (key === 'mode' && (value === 'health' || value === 'repair')) {
+      settings.mode = value;
+      continue;
+    }
     if (key === 'attempts') {
       if (!Array.isArray(value) || !value.length || value.length > MAX_ATTEMPTS)
         throw new Error(`Choose 1 to ${MAX_ATTEMPTS} retry attempts`);
@@ -213,6 +224,7 @@ export function parseRunSettings(input: unknown): RunSettings {
       throw new Error(`Invalid value for ${title}`);
     }
   }
+  if (settings.mode && settings.attempts) throw new Error('Retry attempts require synchronization');
   if (settings.attempts) {
     settings.engines = enginesForRun(settings);
     settings.fallback = true;

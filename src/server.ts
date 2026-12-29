@@ -254,6 +254,61 @@ export class SubsyncarrPlusServer {
       res.json({ run, files, nextOffset: files.length === FILE_PAGE_SIZE ? offset + files.length : null });
     });
 
+    this.app.get('/api/runs/:id/report', (req, res) => {
+      const db = this.stateManager.getDatabase();
+      const run = db.getRun(req.params.id);
+      if (!run) return res.status(404).json({ error: 'Run not found' });
+      res.attachment(`subtitles-${run.id}.json`).type('application/json');
+      const fields = [
+        'path',
+        'status',
+        'results',
+        'success',
+        'message',
+        'diagnostics',
+        'attempts',
+        'engine',
+        'number',
+        'skipped',
+        'duration',
+        'repairs',
+        'warnings',
+        'kind',
+        'count',
+        'cues',
+        'language',
+        'tagged',
+        'encoding',
+        'confidence',
+        'points',
+        'correlation',
+        'offsetMs',
+        'driftMs',
+        'maxShiftMs',
+      ];
+      res.write('{"runId":' + JSON.stringify(run.id) + ',"mode":' + JSON.stringify(run.mode ?? 'sync') + ',"files":[');
+      let offset = 0;
+      const sendPage = () => {
+        while (!res.destroyed) {
+          const files = db.getFileResults(run.id, FILE_PAGE_SIZE, offset);
+          const page = files
+            .map((file) => {
+              const results = Object.entries(JSON.parse(file.engines)).map(([engine, value]) => ({
+                engine,
+                ...(value as object),
+              }));
+              return JSON.stringify({ path: file.file_path, status: file.status, results }, fields);
+            })
+            .join(',');
+          if (!page) return res.end(']}');
+          const ready = res.write((offset ? ',' : '') + page);
+          offset += files.length;
+          if (!ready) return res.once('drain', sendPage);
+        }
+      };
+      sendPage();
+    });
+
     // Get logs for a specific run
     this.app.get('/api/runs/:id/logs', (req, res) => {
       console.log(`[${new Date().toISOString()}] GET /api/runs/${req.params.id}/logs`);
@@ -295,10 +350,16 @@ export class SubsyncarrPlusServer {
       }
       try {
         const settings = parseRunSettings(req.body);
-        if (settings.engines !== undefined || settings.concurrency !== undefined || settings.force !== undefined) {
+        if (
+          settings.mode ||
+          settings.attempts ||
+          settings.engines !== undefined ||
+          settings.concurrency !== undefined ||
+          settings.force !== undefined
+        ) {
           return res
             .status(400)
-            .json({ error: 'Retry sequence, engines, force mode and concurrency are locked after launch' });
+            .json({ error: 'Run mode, retry sequence, engines, force mode and concurrency are locked after launch' });
         }
         this.coordinator.updateActiveSettings(settings);
         return res.json({ success: true });

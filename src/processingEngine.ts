@@ -1,3 +1,5 @@
+import { inspectSubtitle, repairCopy } from './subtitleEncoding';
+import { Diagnostics } from './subtitleAnalysis';
 import { standaloneHistory, translationPath } from './translationHistory';
 import {
   Attempt,
@@ -135,13 +137,14 @@ export class ProcessingEngine extends EventEmitter {
       scanConfig,
       this.enabledEngines,
       typeof initial.translateTo === 'string' ? initial.translateTo : undefined,
-      initial.force === true,
+      initial.force === true || !!initial.mode,
       this.stateManager?.getDatabase(),
       initial.attempts?.some(
         (step) => step.engine === 'autosubsync' && (step.settings.autoSkipForced ?? initial.autoSkipForced) === false,
       )
         ? false
         : initial.autoSkipForced,
+      !!initial.mode,
     );
     this.emit('run:files_found', [...srtFiles, ...scanErrors.map((e) => e.path)], skippedCount, skippedFiles);
     for (const path of skippedFiles)
@@ -150,6 +153,12 @@ export class ProcessingEngine extends EventEmitter {
       this.log(message);
       this.appendFileLog(path, message);
       this.previewRows?.push({ path, action: message });
+      if (initial.mode && !this.previewRows)
+        this.emit('file:engine_completed', {
+          srtPath: path,
+          engine: initial.mode,
+          result: { success: false, message, duration: 0 },
+        });
       this.emit('file:failed', { srtPath: path });
     }
     this.log(
@@ -218,6 +227,44 @@ export class ProcessingEngine extends EventEmitter {
       this.log(skipMsg);
       this.appendFileLog(srtPath, skipMsg);
       this.emit('file:skipped', { srtPath, reason: 'cancelled' });
+      return;
+    }
+
+    if (snapshot.mode) {
+      const mode = snapshot.mode;
+      const diagnostics: Diagnostics = {};
+      const start = Date.now();
+      this.emit('file:started', { srtPath, videoPath: null });
+      let success = true;
+      let message: string;
+      try {
+        const subtitle = await inspectSubtitle(srtPath, diagnostics);
+        currentSignal()?.throwIfAborted();
+        const changes = diagnostics.repairs?.length || diagnostics.encoding;
+        message = changes ? 'Repair available' : 'No repairs needed';
+        if (mode === 'repair' && changes) {
+          message = this.previewRows ? 'Would save repaired copy' : 'Saved ' + (await repairCopy(srtPath, subtitle));
+        }
+        for (const finding of [...diagnostics.repairs!, ...diagnostics.warnings!])
+          message += ' · ' + finding.kind + ': ' + finding.count;
+      } catch (error) {
+        currentSignal()?.throwIfAborted();
+        success = false;
+        message =
+          (error as NodeJS.ErrnoException).code === 'EEXIST'
+            ? 'Repaired copy already exists. Kept both files.'
+            : (error as Error).message;
+      }
+      this.previewRows?.push({ path: srtPath, action: message });
+      if (this.previewRows) return;
+      this.log(`[${mode}] ${fileName} · ${message}`);
+      this.appendFileLog(srtPath, message);
+      this.emit('file:engine_completed', {
+        srtPath,
+        engine: mode,
+        result: { success, message, diagnostics, duration: Date.now() - start },
+      });
+      this.emit(success ? 'file:completed' : 'file:failed', { srtPath });
       return;
     }
 
@@ -311,6 +358,7 @@ export class ProcessingEngine extends EventEmitter {
     let repaired = false;
     const fallback = !!snapshot.attempts || runSetting('fallback') === true;
     let satisfied = false;
+    let invalidInput = false;
     const preview = this.previewRows;
 
     const steps: Attempt[] = snapshot.attempts ?? this.enabledEngines.map((engine) => ({ engine, settings: {} }));
@@ -334,6 +382,15 @@ export class ProcessingEngine extends EventEmitter {
         return;
       }
 
+      if (invalidInput) {
+        finish({
+          success: true,
+          skipped: true,
+          duration: 0,
+          message: 'Skipped because the source subtitle is invalid',
+        });
+        continue;
+      }
       if (fallback && satisfied) {
         finish({ success: true, skipped: true, duration: 0, message: 'Earlier engine succeeded' });
         continue;
@@ -430,7 +487,7 @@ export class ProcessingEngine extends EventEmitter {
         if (skip && fallback) satisfied = true;
         preview.push({
           path: srtPath,
-          action: `${prefix || (fallback ? 'Fallback order · ' : '')}${engine}${tuning}: ${action} ${output}${translate}${this.replaceOriginalSubtitle && (!skip || translation?.pending) ? ' · replace original on success unless empty cues are removed' : ''}`,
+          action: `${prefix || (fallback ? 'Fallback order · ' : '')}${engine}${tuning}: ${action} ${output}${translate}${this.replaceOriginalSubtitle && (!skip || translation?.pending) ? ' · replace original on success unless input is repaired' : ''}`,
         });
         continue;
       }
@@ -494,6 +551,7 @@ export class ProcessingEngine extends EventEmitter {
         currentSignal()?.throwIfAborted();
         const duration = Date.now() - startTime;
         if (result.repaired) repaired = true;
+        if (result.invalidInput) invalidInput = true;
         if (!result.skipped || (result.translation && !result.translation.skipped))
           this.workers.get(srtPath)!.duration += duration;
 

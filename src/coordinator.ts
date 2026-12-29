@@ -227,9 +227,16 @@ export class ProcessingCoordinator {
   }
 
   updateActiveSettings(settings: RunSettings): void {
-    const { concurrency, engines, force, attempts } = this.runSettings;
+    const { concurrency, engines, force, attempts, mode } = this.runSettings;
     validateOutputSuffixes(engines, settings.translateTo);
-    this.runSettings = { ...settings, concurrency, engines, force, ...(attempts ? { attempts, fallback: true } : {}) };
+    this.runSettings = {
+      ...settings,
+      concurrency,
+      engines,
+      force,
+      ...(mode ? { mode } : {}),
+      ...(attempts ? { attempts, fallback: true } : {}),
+    };
     if (this.currentRunId) this.stateManager.getDatabase().saveRunSettings(this.currentRunId, this.runSettings);
   }
 

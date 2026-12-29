@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SubSyncArr-Ng</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=run-picker-2" />
+    <link rel="stylesheet" href="/styles.css?v=subtitle-health-1" />
     <script>
       (function () {
         const savedTheme = localStorage.getItem('subsyncarr_theme');
@@ -390,14 +390,21 @@
           <button id="closeRunSettings" class="btn-close" type="button" aria-label="Close dialog">&times;</button>
         </div>
         <p id="runSettingsScope"></p>
-        <section id="sequenceEditor" hidden>
+        <label>Run mode
+          <select id="runMode">
+            <option value="sync">Synchronize</option>
+            <option value="health">Subtitle health scan</option>
+            <option value="repair">Repair only</option>
+          </select>
+        </label>
+        <fieldset id="sequenceEditor" hidden>
           <label><input id="useSequence" type="checkbox" /> Automatic retry sequence</label>
           <div id="sequenceBody" hidden>
             <p class="muted">Try these steps in order until a sync succeeds. Blank values use the run settings below. Translation runs only on a successful SubSync step.</p>
             <div id="attemptList"></div>
             <button type="button" class="btn small" id="addAttempt">+ Add attempt</button>
           </div>
-        </section>
+        </fieldset>
         <div id="runSettingsFields"></div>
         <pre id="previewResults" hidden tabindex="0" aria-label="Dry run preview"></pre>
         <p id="runSettingsError" role="alert"></p>
@@ -423,6 +430,6 @@
     </div>
 
     <script src="/dashboard-data.js"></script>
-    <script src="/app.js?v=run-picker-2"></script>
+    <script src="/app.js?v=subtitle-health-1"></script>
   </body>
 </html>

@@ -1,3 +1,4 @@
+import { Diagnostics, SubtitleInputError } from './subtitleAnalysis';
 import { standaloneHistory, translationPath, TranslationRecord } from './translationHistory';
 import { computeSrtFingerprint } from './fingerprint';
 import { currentSignal, runSetting, speechBackend } from './runSettings';
@@ -75,6 +76,7 @@ export async function generateSubsyncSubtitles(
   const python = process.env.SUBSYNC_PYTHON || '/opt/subsync/bin/python';
   const bridge = join(__dirname, 'subsyncBridge.py');
   const deadline = Date.now() + getTimeoutMs();
+  const diagnostics: Diagnostics = {};
   let tempDir: string | undefined;
   let releaseStartup: (() => void) | undefined;
   const translate = async (freshSync = false) => {
@@ -122,7 +124,12 @@ export async function generateSubsyncSubtitles(
         throw new Error('Synchronized subtitle changed during translation');
       if (translated && !force && translated !== (await computeSrtFingerprint(translatedPath)))
         throw new Error('Translation changed during retry');
-      if (!publishSubtitle(staged, translatedPath, outputPath, deadline, true, force || !!translated))
+      if (
+        !publishSubtitle(staged, translatedPath, outputPath, deadline, {
+          translation: true,
+          replace: force || !!translated,
+        })
+      )
         throw new Error('Translation destination changed during processing');
       history.saveTranslation(translatedPath, { synced, translated: fingerprint, retry: false, pending });
       const message = `Translated subtitle saved: ${translatedPath}`;
@@ -140,127 +147,141 @@ export async function generateSubsyncSubtitles(
       const translation = await translate();
       return { success: true, message: `Skipping ${outputPath} - already processed`, translation, skipped: true };
     }
-    // Read the original name: encoding normalization can replace it with input.srt.
-    const configuredSubLang = String(runSetting('subtitleLanguage') ?? process.env.SUBSYNC_SUB_LANG ?? '');
-    const configuredRefLang = String(runSetting('refLanguage') ?? process.env.SUBSYNC_REF_LANG ?? '');
-    const subLang = configuredSubLang ? getSubsyncLanguage(configuredSubLang) : subtitleLanguage(srtPath);
-    let refLang = configuredRefLang ? getSubsyncLanguage(configuredRefLang) : undefined;
-    if (configuredSubLang && !subLang) {
-      throw new Error(`SUBSYNC_SUB_LANG is unsupported by SubSync: ${process.env.SUBSYNC_SUB_LANG}`);
-    }
-    if (configuredRefLang && !refLang) {
-      throw new Error(`SUBSYNC_REF_LANG is unsupported by SubSync: ${process.env.SUBSYNC_REF_LANG}`);
-    }
-    const speechEngine = speechBackend(runSetting('speechEngine'));
-    if (!['sphinx', 'vosk', 'whisper'].includes(speechEngine)) {
-      throw new Error('SUBSYNC_SPEECH_ENGINE must be sphinx, vosk, or whisper');
-    }
-    const jobs = String(runSetting('subJobs') ?? (process.env.SUBSYNC_JOBS || '1'));
-    if (!/^[1-9]\d*$/.test(jobs) || !Number.isSafeInteger(Number(jobs))) {
-      throw new Error('SUBSYNC_JOBS must be a positive integer');
-    }
-    const model =
-      speechEngine === 'whisper'
-        ? runSetting('whisperModel')
-        : speechEngine === 'vosk'
-          ? runSetting('voskModel')
-          : undefined;
-    const gpuWhisper = speechEngine === 'whisper' && process.env.SUBSYNC_WHISPER_GPU === '1';
-    if (gpuWhisper && jobs !== '1') {
-      onLog?.(`Whisper Vulkan limits decoder workers to 1 per file (requested ${jobs}).\n`);
-    }
-    let refStream = String(runSetting('refStream') ?? process.env.SUBSYNC_REF_STREAM ?? '');
-    if (refStream && !/^[1-9]\d*$/.test(refStream)) {
-      throw new Error('SUBSYNC_REF_STREAM must be a positive, 1-based stream number');
-    }
-    const lockPath = process.env.SUBSYNC_LOCK_PATH || join(homedir(), '.config', 'subsync', '.subsyncarr.lock');
-    releaseStartup = await reserveStartup(lockPath, deadline);
-    if (!refLang || (!refStream && runSetting('autoAudio'))) {
-      const track = await selectAudio(
-        videoPath,
-        runSetting('autoAudio') === false ? undefined : refLang || subLang,
-        remainingTimeout(deadline),
-        refStream,
-      );
-      refStream = String(track.index + 1);
-      refLang ||= track.language || undefined;
-      if (!refLang) throw new Error('Cannot determine a supported audio language from metadata; set SUBSYNC_REF_LANG');
-      onLog?.(`Selected audio stream ${refStream} (${refLang})`);
-    }
+    return await withUtf8Subtitle(
+      srtPath,
+      onLog,
+      async (inputPath, repaired) => {
+        // Read the original name: encoding normalization can replace it with input.srt.
+        const configuredSubLang = String(runSetting('subtitleLanguage') ?? process.env.SUBSYNC_SUB_LANG ?? '');
+        const configuredRefLang = String(runSetting('refLanguage') ?? process.env.SUBSYNC_REF_LANG ?? '');
+        const subLang = configuredSubLang ? getSubsyncLanguage(configuredSubLang) : subtitleLanguage(srtPath);
+        let refLang = configuredRefLang ? getSubsyncLanguage(configuredRefLang) : undefined;
+        if (configuredSubLang && !subLang) {
+          throw new Error(`SUBSYNC_SUB_LANG is unsupported by SubSync: ${process.env.SUBSYNC_SUB_LANG}`);
+        }
+        if (configuredRefLang && !refLang) {
+          throw new Error(`SUBSYNC_REF_LANG is unsupported by SubSync: ${process.env.SUBSYNC_REF_LANG}`);
+        }
+        const speechEngine = speechBackend(runSetting('speechEngine'));
+        if (!['sphinx', 'vosk', 'whisper'].includes(speechEngine)) {
+          throw new Error('SUBSYNC_SPEECH_ENGINE must be sphinx, vosk, or whisper');
+        }
+        const jobs = String(runSetting('subJobs') ?? (process.env.SUBSYNC_JOBS || '1'));
+        if (!/^[1-9]\d*$/.test(jobs) || !Number.isSafeInteger(Number(jobs))) {
+          throw new Error('SUBSYNC_JOBS must be a positive integer');
+        }
+        const model =
+          speechEngine === 'whisper'
+            ? runSetting('whisperModel')
+            : speechEngine === 'vosk'
+              ? runSetting('voskModel')
+              : undefined;
+        const gpuWhisper = speechEngine === 'whisper' && process.env.SUBSYNC_WHISPER_GPU === '1';
+        if (gpuWhisper && jobs !== '1') {
+          onLog?.(`Whisper Vulkan limits decoder workers to 1 per file (requested ${jobs}).\n`);
+        }
+        let refStream = String(runSetting('refStream') ?? process.env.SUBSYNC_REF_STREAM ?? '');
+        if (refStream && !/^[1-9]\d*$/.test(refStream)) {
+          throw new Error('SUBSYNC_REF_STREAM must be a positive, 1-based stream number');
+        }
+        const lockPath = process.env.SUBSYNC_LOCK_PATH || join(homedir(), '.config', 'subsync', '.subsyncarr.lock');
+        releaseStartup = await reserveStartup(lockPath, deadline);
+        if (!refLang || (!refStream && runSetting('autoAudio'))) {
+          const track = await selectAudio(
+            videoPath,
+            runSetting('autoAudio') === false ? undefined : refLang || subLang,
+            remainingTimeout(deadline),
+            refStream,
+          );
+          refStream = String(track.index + 1);
+          refLang ||= track.language || undefined;
+          if (!refLang)
+            throw new Error('Cannot determine a supported audio language from metadata; set SUBSYNC_REF_LANG');
+          onLog?.(`Selected audio stream ${refStream} (${refLang})`);
+        }
 
-    tempDir = await mkdtemp(join(dirname(outputPath), '.subsync-'));
-    const tempOutput = join(tempDir, 'output.subsync.srt');
+        tempDir = await mkdtemp(join(dirname(outputPath), '.subsync-'));
+        const tempOutput = join(tempDir, 'output.subsync.srt');
 
-    return await withUtf8Subtitle(srtPath, onLog, async (inputPath, repaired) => {
-      if (repaired) replacement = null;
-      const args = [
-        '--cli',
-        '--engine',
-        speechEngine,
-        '--jobs',
-        gpuWhisper ? '1' : jobs,
-        'sync',
-        '--sub',
-        inputPath,
-        '--sub-enc',
-        'UTF-8',
-        '--ref',
-        videoPath,
-        ...(refStream ? ['--ref-stream', refStream] : ['--ref-stream-by-type', 'audio']),
-        '--out',
-        tempOutput.replace(/\{/g, '{{').replace(/\}/g, '}}'),
-        '--out-enc',
-        'UTF-8',
-      ];
-      if (subLang) args.push('--sub-lang', subLang);
-      if (refLang) args.push('--ref-lang', refLang);
+        if (repaired) replacement = null;
+        const args = [
+          '--cli',
+          '--engine',
+          speechEngine,
+          '--jobs',
+          gpuWhisper ? '1' : jobs,
+          'sync',
+          '--sub',
+          inputPath,
+          '--sub-enc',
+          'UTF-8',
+          '--ref',
+          videoPath,
+          ...(refStream ? ['--ref-stream', refStream] : ['--ref-stream-by-type', 'audio']),
+          '--out',
+          tempOutput.replace(/\{/g, '{{').replace(/\}/g, '}}'),
+          '--out-enc',
+          'UTF-8',
+        ];
+        if (subLang) args.push('--sub-lang', subLang);
+        if (refLang) args.push('--ref-lang', refLang);
 
-      // The bridge allows concurrent readers and locks missing-asset downloads
-      // exclusively. File concurrency remains controlled by the worker pool.
-      console.log(`${new Date().toLocaleString()} Processing: subsync ${JSON.stringify(args)}`);
-      const { stdout, stderr } = await execPromise(
-        python,
-        remainingTimeout(deadline),
-        onLog,
-        [
-          bridge,
-          '--notify-ready',
-          lockPath,
-          ...(model ? ['--' + speechEngine + '-model', String(model)] : []),
-          ...args,
-        ],
-        (line) => {
-          releaseStartup?.();
-          const name = line.trim().match(/^ready (.+)$/)?.[1];
-          if (name) onModel?.(name);
-        },
-      );
-      if (!isNonEmptyFile(tempOutput)) {
-        throw Object.assign(new Error('SubSync did not produce a non-empty subtitle file'), { stdout, stderr });
-      }
-      if (!publishSubtitle(tempOutput, outputPath, inputPath, deadline)) {
+        // The bridge allows concurrent readers and locks missing-asset downloads
+        // exclusively. File concurrency remains controlled by the worker pool.
+        console.log(`${new Date().toLocaleString()} Processing: subsync ${JSON.stringify(args)}`);
+        const { stdout, stderr } = await execPromise(
+          python,
+          remainingTimeout(deadline),
+          onLog,
+          [
+            bridge,
+            '--notify-ready',
+            lockPath,
+            ...(model ? ['--' + speechEngine + '-model', String(model)] : []),
+            ...args,
+          ],
+          (line) => {
+            releaseStartup?.();
+            const name = line.trim().match(/^ready (.+)$/)?.[1];
+            if (name) onModel?.(name);
+          },
+        );
+        if (!isNonEmptyFile(tempOutput)) {
+          throw Object.assign(new Error('SubSync did not produce a non-empty subtitle file'), { stdout, stderr });
+        }
+        if (
+          !publishSubtitle(tempOutput, outputPath, inputPath, deadline, {
+            info: diagnostics,
+            fit: stdout + '\n' + stderr,
+          })
+        ) {
+          return {
+            success: true,
+            skipped: true,
+            message: `Skipping ${outputPath} - already processed`,
+            translation: await translate(),
+          };
+        }
         return {
           success: true,
-          skipped: true,
-          message: `Skipping ${outputPath} - already processed`,
-          translation: await translate(),
+          repaired,
+          diagnostics,
+          message: `Successfully processed: ${outputPath}`,
+          translation: await translate(true),
+          stdout: stdout || undefined,
+          stderr: stderr || undefined,
         };
-      }
-      return {
-        success: true,
-        repaired,
-        message: `Successfully processed: ${outputPath}`,
-        translation: await translate(true),
-        stdout: stdout || undefined,
-        stderr: stderr || undefined,
-      };
-    });
+      },
+      diagnostics,
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const execError = error as { stdout?: string; stderr?: string };
     const isTimeout = /SIGTERM|timed out/i.test(message);
     return {
       success: false,
+      diagnostics,
+      invalidInput: error instanceof SubtitleInputError,
       message: isTimeout
         ? `Timeout: ${outputPath} took longer than allowed timeout`
         : `Error processing ${outputPath}: ${message}`,

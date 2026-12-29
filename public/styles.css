@@ -2037,6 +2037,11 @@ button:disabled {
   overflow: auto;
 }
 
+#runSettingsForm > label {
+  display: block;
+  margin: 0 1rem 1rem;
+}
+
 #runSettingsScope,
 #runSettingsError,
 #runSettingsFields {
@@ -2125,6 +2130,7 @@ button:disabled {
 }
 
 #sequenceEditor {
+  min-width: 0;
   margin: 0 1rem 1rem;
   padding: 0.8rem;
   border: 1px solid var(--line);

@@ -1187,9 +1187,41 @@ class SubsyncarrPlusClient {
           label.append(title, control);
           panel.append(label);
         }
+        panel.classList.toggle('repair-options', group === 'repairs');
         fields.append(panel);
       }
       this.setupSequence(data, active, fields, engines);
+      const mode = document.getElementById('runMode');
+      const editor = document.getElementById('sequenceEditor');
+      const syncScope = scope.textContent;
+      mode.value = active?.settings.mode ?? 'sync';
+      mode.disabled = !!active;
+      mode.onchange = () => {
+        this.invalidatePreview();
+        const inspect = mode.value !== 'sync';
+        editor.disabled = inspect;
+        editor.hidden = inspect || (!!active && !active.settings.attempts);
+        for (const panel of fields.querySelectorAll('fieldset:not(.repair-options)')) {
+          panel.disabled = inspect;
+          panel.hidden = inspect || (panel === engines && document.getElementById('useSequence').checked);
+        }
+        const repair = mode.value === 'repair';
+        scope.textContent = inspect
+          ? (paths?.length ? paths.length + ' selected paths' : 'Configured library') +
+            ' · All languages, including previously synced inputs. ' +
+            (repair
+              ? 'Save changed files as .repaired.srt without overwriting existing files.'
+              : 'Read only. Download the JSON report from History.')
+          : syncScope;
+        submit.textContent = active
+          ? 'Save settings'
+          : !inspect
+            ? 'Start run'
+            : repair
+              ? 'Save repaired copies'
+              : 'Scan subtitles';
+      };
+      mode.onchange();
       document.getElementById('previewRun').disabled = false;
       submit.disabled = false;
     } catch (failure) {
@@ -1216,7 +1248,10 @@ class SubsyncarrPlusClient {
     const fields = document.getElementById('runSettingsFields');
     const settings = this.readTuning(fields);
     const sequence = document.getElementById('useSequence').checked;
-    if (!active && sequence) {
+    const mode = document.getElementById('runMode').value;
+    if (mode !== 'sync') {
+      if (!active) settings.mode = mode;
+    } else if (!active && sequence) {
       settings.attempts = [...document.querySelectorAll('#attemptList .attempt-row')].map((row) => ({
         engine: row.querySelector('select').value,
         settings: this.readTuning(row),
@@ -1668,6 +1703,37 @@ class SubsyncarrPlusClient {
     this.closeModal('fileLogsModal');
   }
 
+  renderDiagnostics(info) {
+    if (!info) return '';
+    const lines = [];
+    if (info.cues) lines.push(info.cues + ' cues');
+    if (info.language) lines.push('Detected ' + info.language);
+    if (info.encoding) lines.push(info.encoding + ' to UTF-8');
+    if (info.confidence)
+      lines.push(info.confidence + ' confidence · correlation ' + info.correlation + ' · ' + info.points + ' points');
+    if (info.offsetMs != null)
+      lines.push(
+        'Initial shift ' + info.offsetMs + ' ms · max shift ' + info.maxShiftMs + ' ms · drift ' + info.driftMs + ' ms',
+      );
+    for (const [label, items] of [
+      ['Repair', info.repairs],
+      ['Warning', info.warnings],
+    ]) {
+      for (const item of items ?? [])
+        lines.push(
+          label +
+            ' · ' +
+            item.kind +
+            ' × ' +
+            item.count +
+            (item.cues.length
+              ? ' (cues ' + item.cues.join(', ') + (item.count > item.cues.length ? ', …' : '') + ')'
+              : ''),
+        );
+    }
+    return lines.map((line) => '<div>' + this.escapeHtml(line) + '</div>').join('');
+  }
+
   attemptHistory(engines) {
     const steps = Object.values(SubsyncarrDashboard.engineResults(engines))
       .flatMap((result) => result.attempts || [])
@@ -1682,7 +1748,7 @@ class SubsyncarrPlusClient {
       const translation = step.translation
         ? `<div>Translation · ${step.translation.success ? (step.translation.skipped ? 'Skipped' : 'Passed') : 'Failed'} · ${this.escapeHtml(step.translation.message)}</div>`
         : '';
-      return `<li><strong>${this.escapeHtml(step.engine)} · ${state} · ${step.duration} ms</strong><div>${this.escapeHtml(tuning)}</div><div>${this.escapeHtml(step.message)}</div>${translation}</li>`;
+      return `<li><strong>${this.escapeHtml(step.engine)} · ${state} · ${step.duration} ms</strong><div>${this.escapeHtml(tuning)}</div><div>${this.escapeHtml(step.message)}</div>${this.renderDiagnostics(step.diagnostics)}${translation}</li>`;
     });
     return `<details class="attempt-history"><summary>Retry sequence · ${steps.length} steps</summary><ol>${items.join('')}</ol></details>`;
   }
@@ -1701,7 +1767,7 @@ class SubsyncarrPlusClient {
         const detail = translation
           ? `<div class="engine-result ${translation.success ? 'success' : 'error'}">${translation.success ? '✓' : '×'} Translation · ${this.escapeHtml(translation.message)}</div>`
           : '';
-        return `<div class="engine-result ${status}"><div class="engine-result-row"><span>${icon} ${this.escapeHtml(name)}</span><span class="duration">${SubsyncarrDashboard.formatDuration(result.duration)}</span>${reset}</div>${result.message ? `<div class="engine-error-message">${this.escapeHtml(result.message)}</div>` : ''}</div>${detail}`;
+        return `<div class="engine-result ${status}"><div class="engine-result-row"><span>${icon} ${this.escapeHtml(name)}</span><span class="duration">${SubsyncarrDashboard.formatDuration(result.duration)}</span>${reset}</div>${result.message ? `<div class="engine-error-message">${this.escapeHtml(result.message)}</div>` : ''}${this.renderDiagnostics(result.diagnostics)}</div>${detail}`;
       })
       .join('');
     return (
@@ -1769,7 +1835,7 @@ class SubsyncarrPlusClient {
               ? SubsyncarrDashboard.formatDuration(Date.now() - run.start_time)
               : '—';
           const status = ['running', 'completed', 'cancelled'].includes(run.status) ? run.status : 'idle';
-          return `<tr><td title="${this.escapeHtml(new Date(run.start_time).toLocaleString())}">${this.escapeHtml(new Date(run.start_time).toLocaleString())}</td><td><span class="status-badge ${status}">${this.escapeHtml(run.status)}</span></td><td>${run.total_files}</td>${statCell(counts.completed, 'completed', 'stat-completed')}${statCell(counts.skipped, 'skipped', 'stat-skipped')}${statCell(counts.failed, 'failed', 'stat-failed')}${['ffsubsync', 'autosubsync', 'alass', 'subsync'].map((name) => this.renderEngineCell(stats[name], detailsAvailable)).join('')}<td class="mono muted">${duration}</td><td><button class="btn small" type="button" data-action="run-log" data-run="${this.escapeHtml(run.id)}">Logs</button>${!this.state.isRunning && counts.failed ? `<button class="btn small" type="button" data-action="retry" data-run="${this.escapeHtml(run.id)}" title="Use saved run settings for failed files">${run.forced ? 'Force retry failed' : 'Retry failed'}</button>` : ''}${!this.state.isRunning && run.status === 'interrupted' ? `<button class="btn small" type="button" data-action="resume" data-run="${this.escapeHtml(run.id)}">${run.forced ? 'Resume forced run' : 'Resume'}</button>` : ''}</td></tr>`;
+          return `<tr><td title="${this.escapeHtml(new Date(run.start_time).toLocaleString())}">${this.escapeHtml(new Date(run.start_time).toLocaleString())}</td><td><span class="status-badge ${status}">${this.escapeHtml(run.status)}</span>${run.mode === 'health' ? ' Health scan' : run.mode === 'repair' ? ' Repair only' : ''}</td><td>${run.total_files}</td>${statCell(counts.completed, 'completed', 'stat-completed')}${statCell(counts.skipped, 'skipped', 'stat-skipped')}${statCell(counts.failed, 'failed', 'stat-failed')}${['ffsubsync', 'autosubsync', 'alass', 'subsync'].map((name) => this.renderEngineCell(stats[name], detailsAvailable)).join('')}<td class="mono muted">${duration}</td><td><button class="btn small" type="button" data-action="run-log" data-run="${this.escapeHtml(run.id)}">Logs</button><a class="btn small" href="/api/runs/${encodeURIComponent(run.id)}/report" download>Report</a>${!this.state.isRunning && counts.failed ? `<button class="btn small" type="button" data-action="retry" data-run="${this.escapeHtml(run.id)}" title="Use saved run settings for failed files">${run.forced ? 'Force retry failed' : 'Retry failed'}</button>` : ''}${!this.state.isRunning && run.status === 'interrupted' ? `<button class="btn small" type="button" data-action="resume" data-run="${this.escapeHtml(run.id)}">${run.forced ? 'Resume forced run' : 'Resume'}</button>` : ''}</td></tr>`;
         })
         .join('') || '<tr><td colspan="12" class="no-data">No runs yet. Your scan history will appear here.</td></tr>';
   }
@@ -1856,6 +1922,10 @@ class SubsyncarrPlusClient {
             <div class="file-list-item-name">${this.escapeHtml(name)}</div>
             ${!this.state.isRunning ? this.fileAction(file.file_path, 'rerun', 'Choose engines') : ''}
             ${this.attemptHistory(file.engines)}
+            ${Object.values(SubsyncarrDashboard.engineResults(file.engines))
+              .filter((r) => !r.attempts)
+              .map((r) => this.renderDiagnostics(r.diagnostics))
+              .join('')}
             ${skipReason}
             ${errors}
           </div>`;

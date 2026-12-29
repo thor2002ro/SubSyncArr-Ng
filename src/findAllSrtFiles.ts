@@ -40,7 +40,9 @@ export function sourceSubtitleFilter(engines = getEnabledEngines()) {
   ].map((suffix) => `.${suffix}.`);
 
   return (name: string) =>
-    extname(name).toLowerCase() === '.srt' && !syncedSuffixes.some((suffix) => name.includes(suffix));
+    extname(name).toLowerCase() === '.srt' &&
+    !/\.repaired\.srt$/i.test(name) &&
+    !syncedSuffixes.some((suffix) => name.includes(suffix));
 }
 
 export interface ScanResult {
@@ -57,12 +59,15 @@ export async function findAllSrtFiles(
   force = false,
   history = standaloneHistory,
   autoSkipForced?: unknown,
+  allLanguages = false,
 ): Promise<ScanResult> {
   validateOutputSuffixes(engines, translateTo);
   const languages =
-    process.env.SYNC_LANGUAGES?.split(',')
-      .map((l) => l.trim())
-      .filter(Boolean) || [];
+    (!allLanguages &&
+      process.env.SYNC_LANGUAGES?.split(',')
+        .map((l) => l.trim())
+        .filter(Boolean)) ||
+    [];
   const scanErrors: NonNullable<ScanResult['scanErrors']> = [];
   function report(path: string, error: unknown) {
     const code = (error as NodeJS.ErrnoException)?.code;

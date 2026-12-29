@@ -52,7 +52,7 @@ export class StateManager extends EventEmitter {
     this.db.saveRunSettings(runId, { ...settings, engines: enabledEngines });
 
     // Set the total number of engines that will run (total_files * enabled_engines)
-    const totalEngines = totalFiles * (settings.attempts?.length ?? enabledEngines.length);
+    const totalEngines = settings.mode ? totalFiles : totalFiles * (settings.attempts?.length ?? enabledEngines.length);
     this.db.updateRun(runId, { total_engines: totalEngines, skipped: alreadySyncedCount });
 
     this.currentRunId = runId;
@@ -163,6 +163,7 @@ export class StateManager extends EventEmitter {
         const attempts = prior?.attempts ?? [];
         attempts.push({
           ...attempt,
+          diagnostics: result.diagnostics,
           success: result.success,
           skipped: result.skipped,
           duration: result.duration,
@@ -182,12 +183,20 @@ export class StateManager extends EventEmitter {
       });
 
       // An interrupted sequence must not pause an engine before its retries run.
-      if (!result.skipped && result.success) this.db.recordEngineSuccess(filePath, engine);
+      if (!result.skipped && result.success && !['health', 'repair'].includes(engine))
+        this.db.recordEngineSuccess(filePath, engine);
       if (attempt && attempt.number === attemptCount) {
         for (const [name, outcome] of Object.entries<ProcessingResult>(engines)) {
-          if (!outcome.skipped && !outcome.success) this.db.recordEngineFailure(filePath, name);
+          if (!outcome.skipped && !outcome.success && !outcome.invalidInput)
+            this.db.recordEngineFailure(filePath, name);
         }
-      } else if (!attempt && !result.skipped && !result.success) {
+      } else if (
+        !attempt &&
+        !result.skipped &&
+        !result.success &&
+        !result.invalidInput &&
+        !['health', 'repair'].includes(engine)
+      ) {
         this.db.recordEngineFailure(filePath, engine);
       }
 

@@ -1,3 +1,4 @@
+import type { Diagnostics } from './subtitleAnalysis';
 import { currentSignal, runSetting } from './runSettings';
 import { spawn } from 'child_process';
 import { createInterface } from 'readline';
@@ -31,6 +32,8 @@ export interface ProcessingResult {
   skipped?: boolean;
   unsupported?: boolean;
   repaired?: boolean;
+  diagnostics?: Diagnostics;
+  invalidInput?: boolean;
   translation?: { success: boolean; message: string; skipped?: boolean };
 }
 

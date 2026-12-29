@@ -2,66 +2,44 @@ import { linkSync, lstatSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { currentSignal, runSetting } from './runSettings';
 import { isNonEmptyFile, remainingTimeout } from './helpers';
 
-const timestamp = /^(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})$/;
-
-function milliseconds(value: string): number {
-  const match = timestamp.exec(value);
-  if (!match) return NaN;
-  const [, hours, minutes, seconds, fraction] = match.map(Number);
-  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction;
-}
-
-const cueSeparator = /\r?\n(?:[ \t]*\r?\n)+/;
-
-function parseCue(cue: string) {
-  const [number, timing = '', ...text] = cue.split(/\r?\n/);
-  const [start, end, extra] = timing.trim().split(/\s+-->\s+/);
-  const from = milliseconds(start);
-  const to = milliseconds(end);
-  const valid = /^\d+$/.test(number.trim()) && extra === undefined && from < to && !cue.includes('\0');
-  return { number: number.trim(), from, to, valid, text };
-}
-
-export function removeEmptyCues(source: string) {
-  const removed: string[] = [];
-  const kept = source
-    .trim()
-    .split(cueSeparator)
-    .filter((cue) => {
-      const { number, valid, text } = parseCue(cue);
-      if (!valid || text.join('').trim()) return true;
-      removed.push(number);
-      return false;
-    });
-  if (!removed.length) return { subtitle: source, removed };
-  if (!kept.length) throw new Error('All SRT cues are empty. Original subtitle preserved.');
-  const newline = source.includes('\r\n') ? '\r\n' : '\n';
-  const subtitle = kept.map((cue, i) => cue.replace(/^\s*\d+/, String(i + 1))).join(newline + newline) + newline;
-  return { subtitle, removed };
-}
+import { Diagnostics, validatedTimings } from './subtitleAnalysis';
 
 export function validateSrt(path: string) {
   if (!lstatSync(path).isFile()) throw new Error('Expected a regular subtitle file');
-  const cues = readFileSync(path, 'utf8').trim().split(cueSeparator);
-  return cues.map((cue, index) => {
-    const { from, to, valid, text } = parseCue(cue);
-    if (!valid || !text.join('').trim() || text.some((line) => /^\s*\d+:\d+:\d+.*-->/.test(line))) {
-      throw new Error(`Invalid SRT cue ${index + 1} in ${path}`);
-    }
-    return { from, to };
-  });
+  return validatedTimings(readFileSync(path, 'utf8'), path);
 }
 
-export function checkTiming(source: string, staged: string, translation = false) {
+function checkFit(output: string, info: Diagnostics) {
+  const match = /fit:\s*(\d+)\s+points?,\s*correlation\s+([+-]?(?:[\d.]+(?:e[+-]?\d+)?|nan|inf))/i.exec(output);
+  if (!match) return;
+  info.points = Number(match[1]);
+  info.correlation = Number(match[2]);
+  const min = Number(runSetting('minCorrelation') ?? 0.9);
+  const points = Number(runSetting('minPoints') ?? 3);
+  const weak =
+    !Number.isFinite(info.correlation) || info.correlation > 1 || info.correlation < min || info.points < points;
+  info.confidence = weak ? 'Low' : info.correlation >= 0.98 && info.points >= 10 ? 'High' : 'Moderate';
+  if (weak)
+    throw new Error(
+      `Low confidence: correlation ${info.correlation}, ${info.points} points (minimum ${min}, ${points} points)`,
+    );
+}
+
+export function checkTiming(source: string, staged: string, translation = false, info: Diagnostics = {}) {
   const before = validateSrt(source);
   const after = validateSrt(staged);
   if (before.length !== after.length) throw new Error(`Cue count changed from ${before.length} to ${after.length}`);
   const limit = Number(runSetting('maxShift') ?? 120) * 1000;
   const span = before[before.length - 1].to - before[0].from;
   const offset = after[0].from - before[0].from;
+  info.offsetMs = offset;
+  info.maxShiftMs = 0;
+  info.driftMs = 0;
   for (const [i, cue] of after.entries()) {
     const start = cue.from - before[i].from;
     const end = cue.to - before[i].to;
+    info.maxShiftMs = Math.max(info.maxShiftMs, Math.abs(start), Math.abs(end));
+    info.driftMs = Math.max(info.driftMs, Math.abs(start - offset));
     if (translation) {
       if (start || end) throw new Error(`Translation changed timestamps at cue ${i + 1}`);
       continue;
@@ -78,11 +56,16 @@ export function publishSubtitle(
   destination: string,
   source: string,
   deadline: number,
-  translation = false,
-  replace = !!runSetting('force'),
+  {
+    translation = false,
+    replace = !!runSetting('force'),
+    info = {},
+    fit,
+  }: { translation?: boolean; replace?: boolean; info?: Diagnostics; fit?: string } = {},
 ): boolean {
   currentSignal()?.throwIfAborted();
-  checkTiming(source, staged, translation);
+  checkTiming(source, staged, translation, info);
+  if (fit) checkFit(fit, info);
   const existing = lstatSync(destination, { throwIfNoEntry: false });
   remainingTimeout(deadline);
   if (replace) {
