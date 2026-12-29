@@ -67,7 +67,7 @@ No single subtitle synchronization algorithm works perfectly for every scenario 
 
 ### 4. `subsync` (Subtitle Speech Synchronizer)
 
-- **Source**: [neck0l/subsync](https://github.com/neck0l/subsync), the modernized SubSync fork, pinned in the Docker build.
+- **Source**: [nekiklokan/subsync](https://github.com/nekiklokan/subsync), the modernized SubSync fork, pinned in the Docker build.
 - **How it works**: Recognizes words in the video's audio and correlates them with subtitle words to correct delay and pace. Different subtitle/audio languages require an available dictionary from upstream.
 - **Output**: `<filename>.<lang>.subsync.srt`, always UTF-8. Legacy-encoded input is normalized temporarily; the original source is preserved unless replacement is explicitly enabled.
 - **Engine selection**: All four engines are enabled by default (`INCLUDE_ENGINES=ffsubsync,autosubsync,alass,subsync`). Set `INCLUDE_ENGINES=subsync` to use it alone, or specify a subset to choose engines explicitly.
@@ -135,9 +135,9 @@ The defaults pin the latest upstream default-branch commits checked on
 | Engine      | Upstream                                                        | Commit                                     | Docker target         |
 | :---------- | :-------------------------------------------------------------- | :----------------------------------------- | :-------------------- |
 | ffsubsync   | [smacke/ffsubsync](https://github.com/smacke/ffsubsync)         | `de310ac6944b8260431a48ee741e7063cec49b0f` | `ffsubsync-builder`   |
-| autosubsync | [oseiskar/autosubsync](https://github.com/oseiskar/autosubsync) | `b392da2713aafe6de83e08e2571198988612febc` | `autosubsync-builder` |
+| autosubsync | [oseiskar/autosubsync](https://github.com/oseiskar/autosubsync) | `50a5b547e710ae53aba39d4b8bf2ce3e07002ab3` | `autosubsync-builder` |
 | alass       | [kaegi/alass](https://github.com/kaegi/alass)                   | `874f02d9577182752a0f969b6d6b98fd65bdf1fc` | `alass-builder`       |
-| SubSync     | [neck0l/subsync](https://github.com/neck0l/subsync)             | `1ff7bc91b87fe6644250323b8add790f8a9df2f2` | `subsync-builder`     |
+| SubSync     | [nekiklokan/subsync](https://github.com/nekiklokan/subsync)             | `1ff7bc91b87fe6644250323b8add790f8a9df2f2` | `subsync-builder`     |
 
 To build an individual engine container for inspection, use its target:
 
@@ -158,7 +158,7 @@ data; model provenance and license are in `assets/autosubsync/`. Python/Rust
 dependencies come from their package registries. All Docker stages use Alpine 3.24 with musl.
 Node.js 26 and FFmpeg 8.1 come from Alpine. FFmpeg, ffprobe and SubSync use the
 same shared libraries. The image builds [PocketSphinx 5.1.1](https://github.com/cmusphinx/pocketsphinx/releases/tag/v5.1.1),
-Vosk 0.3.50 and whisper.cpp 1.8.4 from checksum-pinned sources. The first build
+Vosk 0.3.50 and whisper.cpp 1.9.6 from checksum-pinned sources. The first build
 compiles Kaldi and Vulkan shaders and can take several minutes. Set
 `--build-arg VOSK_BUILD_JOBS=2` to reduce compiler memory use on smaller hosts.
 

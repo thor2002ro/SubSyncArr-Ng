@@ -15,18 +15,16 @@ ARG VOSK_BUILD_JOBS=4
 RUN sh /tmp/build-vosk.sh
 
 FROM build-base AS whisper-builder
-RUN apk add --no-cache cmake shaderc vulkan-headers vulkan-loader-dev
+RUN apk add --no-cache cmake shaderc spirv-headers vulkan-headers vulkan-loader-dev
 RUN mkdir -p /opt/engine-licenses
-# Alpine Vulkan-Hpp requires named setters for the queue and extension lists.
-# v1.8.4, verified against commit 9386f239401074690479731c1e41683fbbeac557.
-RUN curl -fsSL --retry 3 --retry-all-errors https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.4 -o /tmp/whisper.tar.gz \
-    && echo 'b26f30e52c095ccb75da40b168437736605eb280de57381887bf9e2b65f31e66  /tmp/whisper.tar.gz' | sha256sum -c - \
+# v1.9.6, verified against commit 96ec4d9823e9d0211944172da35f9f29134af990.
+RUN curl -fsSL --retry 3 --retry-all-errors https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.9.6 -o /tmp/whisper.tar.gz \
+    && echo '7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445  /tmp/whisper.tar.gz' | sha256sum -c - \
     && mkdir /tmp/whisper \
     && tar -xf /tmp/whisper.tar.gz --strip-components=1 -C /tmp/whisper \
-    && sed -i '/device_create_info = {/,/^        };/c\        device_create_info.setQueueCreateInfos(device_queue_create_infos).setPEnabledExtensionNames(device_extensions);' /tmp/whisper/ggml/src/ggml-vulkan/ggml-vulkan.cpp \
     && cmake -S /tmp/whisper -B /tmp/whisper-build -DCMAKE_BUILD_TYPE=Release \
        -DCMAKE_INSTALL_PREFIX=/opt/speech -DCMAKE_INSTALL_LIBDIR=lib -DGGML_NATIVE=OFF \
-       -DGGML_VULKAN=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_SERVER=OFF \
+       -DGGML_VULKAN=ON -DWHISPER_BUILD_IS_DEV=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_SERVER=OFF \
     && cmake --build /tmp/whisper-build --parallel 4 \
     && cmake --install /tmp/whisper-build \
     && cp /tmp/whisper/LICENSE /opt/engine-licenses/whisper.cpp.txt
@@ -60,7 +58,7 @@ COPY assets/subsync/ffmpeg-9.patch /tmp/subsync-ffmpeg-9.patch
 COPY assets/subsync/speech-backends.patch /tmp/subsync-speech-backends.patch
 COPY assets/subsync/pocketsphinx-5.patch /tmp/pocketsphinx-5.patch
 RUN git init /tmp/subsync \
-    && git -C /tmp/subsync remote add origin https://github.com/neck0l/subsync.git \
+    && git -C /tmp/subsync remote add origin https://github.com/nekiklokan/subsync.git \
     && git -C /tmp/subsync fetch --depth 1 origin "$SUBSYNC_COMMIT" \
     && git -C /tmp/subsync checkout --detach FETCH_HEAD \
     && test "$(git -C /tmp/subsync rev-parse HEAD)" = "$SUBSYNC_COMMIT" \
@@ -157,7 +155,7 @@ ENV PGID=1000
 ENV WEB_HOST=0.0.0.0
 ENV CRON_SCHEDULE="0 0 * * *"
 ENV NODE_OPTIONS="--max-old-space-size=512"
-# ffsubsync also installs a 'subsync' alias; the neck0l CLI must resolve first.
+# ffsubsync also installs a 'subsync' alias; the nekiklokan CLI must resolve first.
 ENV PATH="/opt/subsync/bin:/opt/ffsubsync/bin:/opt/autosubsync/bin:$PATH"
 ENV PYTHONWARNINGS="ignore::UserWarning"
 ENV PYTHONUNBUFFERED=1
