@@ -17,6 +17,44 @@
  	m_ctx = whisper_init_from_file_with_params(m_modelPath.c_str(), cparams);
  	if (m_ctx == NULL)
  		throw EXCEPTION("can't load Whisper model")
+@@ -142,6 +145,10 @@ void WhisperSpeechRecognition::processBuffer()
+ 	params.translate        = false;
+ 	params.language         = m_language.c_str();
+ 	params.no_context       = true;
++	// Ask whisper.cpp to split at timed word boundaries, keeping subwords together.
++	params.token_timestamps = true;
++	params.split_on_word    = true;
++	params.max_len          = 1;
+ 
+ 	int res = whisper_full(m_ctx, params, m_buffer.data(), (int) m_buffer.size());
+ 	if (res != 0)
+@@ -163,7 +170,7 @@ void WhisperSpeechRecognition::processBuffer()
+ 		const double t0 = whisper_full_get_segment_t0(m_ctx, i) / 100.0;
+ 		const double t1 = whisper_full_get_segment_t1(m_ctx, i) / 100.0;
+ 
+-		// Split the segment text into words, spreading [t0, t1] proportionally.
++		// Only interpolate if a timed segment still contains multiple words.
+ 		std::string seg = ctext;
+ 		std::vector<std::string> words;
+ 		std::istringstream ss(seg);
+@@ -172,7 +179,7 @@ void WhisperSpeechRecognition::processBuffer()
+ 		while (ss >> tok)
+ 		{
+ 			words.push_back(tok);
+-			totalChars += tok.size();
++			totalChars += Utf8::size(tok);
+ 		}
+ 		if (words.empty() || totalChars == 0)
+ 			continue;
+@@ -181,7 +188,7 @@ void WhisperSpeechRecognition::processBuffer()
+ 		double acc = 0.0;
+ 		for (const auto &w : words)
+ 		{
+-			const double frac = (double) w.size() / (double) totalChars;
++			const double frac = (double) Utf8::size(w) / (double) totalChars;
+ 			const double wStart = t0 + acc * segDur;
+ 			const double wDur = frac * segDur;
+ 			acc += frac;
 --- a/subsync/assets/mgr.py
 +++ b/subsync/assets/mgr.py
 @@ -87,10 +87,13 @@
