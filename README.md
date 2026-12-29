@@ -314,7 +314,7 @@ when that copy has been consumed by replacement or an external tool.
 | `SUBSYNC_VOSK_MODEL` | `auto` | Choose by reference audio language or use a [Vosk catalog key](src/voskModels.json). |
 | `SUBSYNC_SPEECH_ENGINE` | `sphinx`                             | `sphinx`, `vosk`, or `whisper`. All three are bundled. Vosk and Whisper need local models.                                                          |
 | `SUBSYNC_WHISPER_MODEL` | `large-v3-turbo-q5_0` | Default Whisper model for scheduled runs and the WebUI on CPU and Vulkan. |
-| `SUBSYNC_WHISPER_GPU`  | `0`                                 | Set to `1` to let Whisper use Vulkan. The container needs access to a compatible GPU render node. |
+| `SUBSYNC_WHISPER_GPU` | `1` | Whisper automatically uses available Vulkan hardware. Set to `0` to force CPU. |
 | `SUBSYNC_SUB_LANG`      | _(automatic)_                        | Subtitle language override. Otherwise inferred from the original filename, with upstream detection used when no tag is available. Accepts supported two-/three-letter aliases, e.g. `en`, `eng`, `ron`.               |
 | `SUBSYNC_REF_LANG`      | _(audio metadata)_                   | Audio language override. Set it when metadata is missing or unsupported. It describes the selected stream's language; use `SUBSYNC_REF_STREAM` to select a different stream.                                          |
 | `SUBSYNC_REF_STREAM`    | _(match or first audio)_               | Positive **1-based absolute container stream number**, including video and other streams. For example, a video stream followed by an audio stream makes that audio stream number `2`.                                 |
@@ -426,16 +426,16 @@ three-letter code. For English, use one of these files:
 Choose the speech backend in the dashboard's run settings or set
 `SUBSYNC_SPEECH_ENGINE=vosk` or `SUBSYNC_SPEECH_ENGINE=whisper` for scheduled runs.
 
-### Whisper GPU acceleration
+### Vulkan acceleration for Whisper
 
 The image includes the Vulkan loader (`libvulkan.so.1`), Mesa Vulkan drivers
-(including AMD RADV and Intel drivers), their ICD files, and Whisper's
+(including AMD RADV and Intel drivers), their ICD files, and the shared
 `libggml-vulkan.so` backend. The host supplies the kernel GPU driver and its
-`/dev/dri/renderD*` device. PocketSphinx and Vosk use CPU in this image.
+`/dev/dri/renderD*` device. Vosk uses CPU-only OpenBLAS. PocketSphinx also uses CPU.
 
 Startup logs show the configured run, engine, and service settings. When Vulkan
-is enabled or a render node is passed through, they also show render-node access
-and the devices Whisper's Vulkan backend can see.
+is enabled for Whisper, they also show render-node access
+and the devices the shared Vulkan backend can see.
 
 Vulkan Whisper uses one decoder worker per file. File-level concurrency is
 controlled separately by `MAX_CONCURRENT_SYNC_TASKS` or the run settings.
@@ -444,7 +444,7 @@ controlled separately by `MAX_CONCURRENT_SYNC_TASKS` or the run settings.
    `--device=/dev/dri/renderD128` with the actual host device path. In Unraid,
    add it as a **Device** mapping. The sample Compose file has a commented
    `devices` entry.
-2. Set `SUBSYNC_WHISPER_GPU=1` and recreate the container. Select Whisper in the
+2. Recreate the container. Both engines detect Vulkan automatically. Select Whisper in the
    WebUI or set `SUBSYNC_SPEECH_ENGINE=whisper` for scheduled runs.
 3. Run a sync and check the engine log. A line such as `using Vulkan0 backend`
    confirms Vulkan was selected. Check the device name in the same log to
@@ -473,7 +473,7 @@ Force runs disable orphan quarantine, even when `DELETE_ORPHANED_SRT=true`.
 They also regenerate the selected translation. Each validated result replaces
 its previous output atomically. Failed attempts leave the prior output in place.
 Force defaults to **No** on each new run. Original replacement still follows
-`REPLACE_ORIGINAL_SUBTITLE`. The Whisper GPU setting applies to the container.
+`REPLACE_ORIGINAL_SUBTITLE`. Both GPU settings apply to the container.
 
 Under **subsync**, choose **Translate to** to save a translated copy of the synced
 subtitle, for example `Episode.en.subsync.ro.srt` for Romanian. The language now

@@ -14,7 +14,7 @@ services:
       - ${DATA}/Multimedia/Film:/movies
       - ${DATA}/Multimedia/Serie Tv:/tv
       - ${DOCKER_APPDATA}/subsyncarr:/app/data # Persist database across restarts
-    # For Vulkan Whisper, expose the host render node and enable the environment flag below.
+    # Expose the host render node for automatic Vulkan acceleration in Whisper.
     # devices:
     #   - /dev/dri/renderD128:/dev/dri/renderD128
     restart: unless-stopped
@@ -39,7 +39,7 @@ services:
       # - SUBSYNC_SPEECH_ENGINE=whisper # sphinx (default), vosk, or whisper
       # - SUBSYNC_VOSK_MODEL=auto # Audio language, English defaults to en-us-0.22-lgraph
       # - SUBSYNC_WHISPER_MODEL=large-v3-turbo-q5_0 # Default on both CPU and GPU
-      # - SUBSYNC_WHISPER_GPU=1         # Enable Vulkan when using Whisper
+      # - SUBSYNC_WHISPER_GPU=0         # Force Whisper to use CPU
       # - SUBSYNC_SUB_LANG=ron          # Override subtitle language; otherwise inferred
       # - SUBSYNC_REF_LANG=eng          # Set when audio language metadata is missing/wrong
       # - SUBSYNC_REF_STREAM=2          # 1-based absolute stream number, including video

@@ -496,6 +496,33 @@ def prepare_startup_models(lock_path):
     return 0
 
 
+def vulkan_devices():
+    from ctypes import CDLL, c_int, c_void_p
+
+    try:
+        vulkan = CDLL('libggml-vulkan.so')
+        vulkan.ggml_backend_vk_reg.restype = c_void_p
+        vulkan.ggml_backend_vk_get_device_count.restype = c_int
+        if vulkan.ggml_backend_vk_reg():
+            return vulkan, vulkan.ggml_backend_vk_get_device_count()
+    except (OSError, AttributeError):
+        pass
+    return None, 0
+
+
+def configure_whisper_workers(args):
+    # Explicit GPU requests are already limited by generateSubsyncSubtitles.
+    if os.environ.get('SUBSYNC_WHISPER_GPU') or '--engine' not in args or '--jobs' not in args:
+        return
+    engine = args.index('--engine') + 1
+    index = args.index('--jobs') + 1
+    if args[engine:engine + 1] != ['whisper'] or index >= len(args) or args[index] == '1':
+        return
+    if vulkan_devices()[1]:
+        print(f'Whisper Vulkan limits decoder workers to 1 per file (requested {args[index]}).', flush=True)
+        args[index] = '1'
+
+
 def report_startup():
     settings = {
         'Run defaults': {
@@ -516,7 +543,7 @@ def report_startup():
             'SUBSYNC_REF_STREAM': None,
             'SUBSYNC_SUB_LANG': None,
             'SUBSYNC_VOSK_MODEL': 'auto',
-            'SUBSYNC_WHISPER_GPU': '0',
+            'SUBSYNC_WHISPER_GPU': '1',
             'SUBSYNC_WHISPER_MODEL': WHISPER['default'],
             'GGML_VK_VISIBLE_DEVICES': None,
             'AUTOSUBSYNC_PARALLELISM': None,
@@ -544,32 +571,27 @@ def report_startup():
     auth = 'enabled' if os.environ.get('DASHBOARD_AUTH') else 'disabled'
     print(f'Container user: UID={os.getuid()} GID={os.getgid()} · Dashboard auth: {auth}', flush=True)
 
-    enabled = os.environ.get('SUBSYNC_WHISPER_GPU') == '1'
-    devices = sorted(path for path in Path('/dev/dri').glob('renderD*') if path.is_char_device())
-    if not enabled and not devices:
+    enabled = (os.environ.get('SUBSYNC_WHISPER_GPU') or '1') == '1'
+    print("Vosk: CPU (OpenBLAS)", flush=True)
+    if not enabled:
         return
+    devices = sorted(path for path in Path("/dev/dri").glob("renderD*") if path.is_char_device())
     access = ', '.join(f'{path} ({"accessible" if os.access(path, os.R_OK | os.W_OK) else "permission denied"})'
                        for path in devices) or 'none mounted'
-    print(f'Whisper Vulkan: {"enabled" if enabled else "disabled"} · Render nodes: {access}', flush=True)
+    print(f'Whisper Vulkan: {"automatic" if enabled else "disabled"} · Render nodes: {access}', flush=True)
 
-    from ctypes import CDLL, byref, c_int, c_size_t, c_void_p, create_string_buffer
+    from ctypes import byref, c_size_t, create_string_buffer
 
-    vulkan = CDLL('libggml-vulkan.so.0')
-    vulkan.ggml_backend_vk_reg.restype = c_void_p
-    vulkan.ggml_backend_vk_get_device_count.restype = c_int
-    if not vulkan.ggml_backend_vk_reg():
-        print('Whisper Vulkan: backend initialization failed')
-        return
-    count = vulkan.ggml_backend_vk_get_device_count()
+    vulkan, count = vulkan_devices()
     if not count:
-        print('Whisper Vulkan: no compatible device found; Whisper will use CPU')
+        print('Vulkan: no compatible device found; using CPU')
         return
     for index in range(count):
         name = create_string_buffer(256)
         free, total = c_size_t(), c_size_t()
         vulkan.ggml_backend_vk_get_device_description(index, name, c_size_t(len(name)))
         vulkan.ggml_backend_vk_get_device_memory(index, byref(free), byref(total))
-        print(f'Whisper Vulkan{index}: {name.value.decode(errors="replace")} '
+        print(f'Vulkan{index}: {name.value.decode(errors="replace")} '
               f'({free.value // (1024 ** 2)} MiB free / {total.value // (1024 ** 2)} MiB total)')
 
 
@@ -632,6 +654,7 @@ def main():
         except Exception as error:
             print(f'SubSync model preparation: {error}', file=sys.stderr)
             return 1
+    configure_whisper_workers(args)
     with lock_path.open('a') as cache_lock:
         # Import and initialize upstream only after gaining read access: its
         # asset manager reads the on-disk catalog and model descriptors lazily.

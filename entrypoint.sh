@@ -27,7 +27,7 @@ if [ "$(id -u node)" != "$PUID" ] || [ "$(id -g node)" != "$PGID" ]; then
 fi
 
 # gosu initializes groups from /etc/group when switching to node.
-if [ "${SUBSYNC_WHISPER_GPU:-0}" = 1 ]; then
+if [ "${SUBSYNC_WHISPER_GPU:-1}" = 1 ]; then
   for device in /dev/dri/renderD*; do
     [ -c "$device" ] || continue
     render_gid=$(stat -c '%g' "$device") || exit 1

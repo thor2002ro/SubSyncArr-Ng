@@ -13,7 +13,7 @@
  
  	whisper_context_params cparams = whisper_context_default_params();
 +	const char *gpu = std::getenv("SUBSYNC_WHISPER_GPU");
-+	cparams.use_gpu = gpu && string(gpu) == "1";
++	cparams.use_gpu = !gpu || !*gpu || string(gpu) == "1";
  	m_ctx = whisper_init_from_file_with_params(m_modelPath.c_str(), cparams);
  	if (m_ctx == NULL)
  		throw EXCEPTION("can't load Whisper model")
