@@ -62,7 +62,7 @@ export const RUN_FIELDS = {
     ['repairInvisible', 'Clean invisible characters (default Yes)', 'boolean'],
   ],
   general: [
-    ['calibrate', 'Auto-calibrate from speech when delay is blank (default No for Whisper, Yes otherwise)', 'boolean'],
+    ['calibrate', 'Auto-calibrate from speech when delay is blank (default Yes)', 'boolean'],
     ['retry', 'Retry engines paused after failures', 'boolean'],
     ['fallback', 'Try engines in order until one succeeds', 'boolean'],
     ['autoAudio', 'Match audio to subtitle language', 'boolean'],
@@ -88,7 +88,7 @@ export const RUN_FIELDS = {
     ['alassNoSplit', 'Disable splitting', 'boolean'],
   ],
   subsync: [
-    ['whisperDelay', 'Whisper Delay in ms (+ later, default 0)', 'integer', -5000, 5000],
+    ['whisperDelay', 'Whisper Delay in ms (+ later, blank for local calibration)', 'integer', -5000, 5000],
     ['voskDelay', 'Vosk Delay in ms (+ later, fallback 0)', 'integer', -5000, 5000],
     ['sphinxDelay', 'PocketSphinx Delay in ms (+ later, fallback 0)', 'integer', -5000, 5000],
     ['minCorrelation', 'Minimum correlation (default 0.90)', 'number', 0, 1],

@@ -91,3 +91,203 @@
  
      asset = assets.getAsset('speech', [lang])
      if asset.localVersion():
+--- a/subsync/synchro/controller.py
++++ b/subsync/synchro/controller.py
+@@ -372,14 +372,25 @@
+             self._onFinish(self._terminated)
+
+     def _runTask(self, task, timeout, interactive):
++        if self._runAttempt(task, timeout, interactive, sample=True) and not self._terminated:
++            logger.info('incomplete Whisper alignment in fixed windows, retrying with adaptive search')
++            self._runAttempt(task, timeout, interactive, sample=False)
++
++    def _runAttempt(self, task, timeout, interactive, sample):
++        sampled = False
++        seekFailed = False
+         try:
+             from .synchronizer import Synchronizer
+-            self._onJobStart(task)
++            if sample:
++                self._onJobStart(task)
+             self._sync = sync = Synchronizer(task.sub, task.ref)
+             sync.onUpdate = self._semaphore.release
+             sync.onError = lambda src, err: self._onError(task, src, err)
+
+             sync.init(self._options, runCb=lambda: not self._terminated)
++            if (sample and not interactive and not self._terminated and sync.refPipelines
++                    and task.ref.type == 'audio' and settings().get('speechEngine') == 'whisper'):
++                sampled = sync.sampleDialogue(self._options)
+             if not self._terminated:
+                 sync.start()
+
+@@ -391,9 +402,13 @@
+                 lastTime = time.monotonic() - timeout
+
+             while not self._terminated and sync.isRunning() \
+-                    and (interactive or minEffort >= 1.0 or status.effort < minEffort
++                    and (sampled or interactive or minEffort >= 1.0 or status.effort < minEffort
+                             or (not status.correlated and status.effort < 1.0)):
+                 self._semaphore.acquire(timeout=timeout)
++                if sampled and sync.nextWindow and not self._terminated:
++                    if not sync.advanceWindow(self._options, runCb=lambda: not self._terminated):
++                        seekFailed = True
++                        break
+                 status = sync.getStatus()
+
+                 if timeout is not None:
+@@ -403,6 +418,7 @@
+                         self._onJobUpdate(task, status)
+
+         except Exception as err:
++            sampled = False
+             logger.warning('%r', err, exc_info=True)
+             self._onError(task, 'core', err)
+
+@@ -411,6 +427,8 @@
+             status = sync.getStatus()
+             logger.info('result: %r', status)
+             succeeded = not self._terminated and status and status.correlated
++            if sampled and not self._terminated and (seekFailed or not succeeded):
++                return True
+             path = None
+
+             if not interactive and succeeded and task.out:
+--- a/subsync/synchro/synchronizer.py
++++ b/subsync/synchro/synchronizer.py
+@@ -17,6 +17,9 @@
+         self.onUpdate = lambda: None
+         self.onError = lambda src, err: None
+
++        self.windowCount = 0
++        self.pendingWindows = []
++        self.nextWindow = False
+         self.stats = gizmo.CorrelationStats()
+         self.effortBegin = None
+         self.statsLock = threading.Lock()
+@@ -95,9 +98,7 @@
+         self.refPipelines = pipeline.createProducerPipelines(self.ref, no=options['jobsNo'], runCb=runCb)
+
+         for p in self.refPipelines:
+-            p.connectEosCallback(self.onRefEos)
+-            p.connectErrorCallback(self.onRefError)
+-            p.addWordsListener(self.refWordsSink)
++            self.connectReference(p)
+
+         self.pipelines = [ self.subPipeline ] + self.refPipelines
+
+@@ -123,6 +124,7 @@
+                     wd = wordsdump.WordsFileDump(path, overwrite=True)
+                 else:
+                     wd = wordsdump.WordsStdoutDump(srcId)
++                wd.sourceId = srcId
+                 self.wordsDumpers.append(wd)
+                 for source in sources:
+                     source.addWordsListener(wd.pushWord)
+@@ -151,6 +153,10 @@
+         return False
+
+     def getProgress(self):
++        if self.windowCount and self.refPipelines:
++            done = self.windowCount - len(self.pendingWindows) - 1
++            current = self.refPipelines[0].getProgress() or 0
++            return (done + min(1, max(0, current))) / self.windowCount
+         psum = 0.0
+         plen = 0
+
+@@ -176,7 +182,7 @@
+         with self.statsLock:
+             stats = self.stats
+             progress = self.getProgress()
+-            begin = self.effortBegin
++            begin = None if self.windowCount else self.effortBegin
+
+         effort = -1
+         if begin is not None and begin < 1.0:
+@@ -246,9 +252,87 @@
+
+     def onRefEos(self):
+         logger.info('references read done')
++        self.nextWindow = bool(self.pendingWindows)
+         self.checkIfAllPipelinesDone()
+
++    def connectReference(self, ref):
++        ref.connectEosCallback(self.onRefEos)
++        ref.connectErrorCallback(self.onRefError)
++        ref.addWordsListener(self.refWordsSink)
++
++    def sampleDialogue(self, options):
++        from math import ceil, isfinite
++        refs = self.refPipelines
++        duration = refs[0].duration
++        effort = options['minEffort']
++        target = options['minPointsNo']
++        if not (0 < effort < 1 and target > 0 and isfinite(duration) and duration > 0):
++            return False
++        subs = self._loadOriginalSubtitles()
++        if not subs:
++            return False
++        lines = sorted((s.start / 1000, s.end / 1000) for s in subs
++                       if 0 <= s.start < s.end <= duration * 1000 and s.text.strip())
++        # Spread the requested dialogue budget across the timeline. Sparse passages need more audio.
++        budget = ceil(len(lines) * effort)
++        if budget < 2 * target:
++            return False
++        count = len(refs) if len(refs) > 1 else ceil(budget / target)
++        size = max(target, ceil(budget / count))
++        width = duration / count
++        windows = []
++        cursor = 0
++        for i in range(count):
++            begin = i * width
++            while cursor < len(lines) and lines[cursor][0] < begin:
++                cursor += 1
++            if cursor == len(lines) or lines[cursor][0] >= begin + width:
++                continue
++            end = min(begin + width, lines[min(cursor + size - 1, len(lines) - 1)][1])
++            windows.append((begin, end))
++        if len(windows) < 2 or (len(refs) > 1 and len(windows) != len(refs)):
++            return False
++        if len(refs) == 1:
++            try:
++                refs[0].selectTimeWindow(*windows[0])
++            except gizmo.Error:
++                return False
++            self.windowCount = len(windows)
++            self.pendingWindows = windows[1:]
++        else:
++            for ref, (_, end) in zip(refs, windows):
++                ref.extractor.selectEndTime(end)
++        return True
++
++    def advanceWindow(self, options, runCb):
++        # Release the previous decoder before loading another model on the GPU.
++        self.nextWindow = False
++        self.refPipelines[0].destroy()
++        self.refPipelines.clear()
++        self.pipelines.pop()
++        begin, end = self.pendingWindows.pop(0)
++        ref = pipeline.createProducerPipeline(self.ref, runCb)
++        self.refPipelines.append(ref)
++        self.pipelines.append(ref)
++        try:
++            ref.selectTimeWindow(begin, end)
++        except gizmo.Error:
++            logger.warning('Whisper window seek failed', exc_info=True)
++            return False
++        self.connectReference(ref)
++        ref.configure(minWordLen=options['minWordLen'], minWordProb=options['minWordProb'])
++        for wd in self.wordsDumpers:
++            if wd.sourceId == 'refRaw':
++                ref.getRawWordsSource().addWordsListener(wd.pushWord)
++            elif wd.sourceId == 'refPipe' or (wd.sourceId == 'ref' and not self.translator):
++                ref.addWordsListener(wd.pushWord)
++        ref.start('Pipeline1')
++        return True
++
+     def checkIfAllPipelinesDone(self):
++        if self.pendingWindows:
++            self.onUpdate()
++            return
+         for p in self.pipelines:
+             if p.isRunning():
+                 return

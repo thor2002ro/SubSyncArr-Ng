@@ -472,9 +472,48 @@ temporary mono FLAC reference that preserves timing. For ffsubsync, the
 reference also includes supported embedded text subtitles. Allow extra processing
 time and disk space beside the subtitle.
 
-Whisper keeps its sync timestamps by default. Set **Auto-calibrate** to **Yes** to enable speech calibration for Whisper. Other engines enable it by default.
+Whisper plans its audio samples from the source subtitle timings. SubSync's
+effort setting and minimum match count determine the target number of lines.
+The decoder samples across the timeline and uses longer sections where
+lines are farther apart. With one worker (including Vulkan), it releases
+each decoder before starting the next section. Multiple workers keep their
+own portions of the timeline.
 
-Calibration compares cue starts after pauses with WebRTC voice activity
+If the source has too few lines to sample reliably, SubSync uses its
+normal search. A failed seek or an inconclusive fit can trigger a second
+search and add processing time.
+
+With **Auto-calibrate** enabled (the default), leave **Whisper Delay** blank
+to correct timing locally. An explicit delay, including zero, disables local
+corrections. Positive values move subtitles later.
+
+Whisper measures the change in audio power around each detected speech
+start. The median change across the track sets the reference level for
+distinguishing speech from background sound. The median cue duration,
+spacing between lines and spacing between strong speech starts determine
+how far to search for matches and where the timing can change.
+
+The search groups cues into whole-minute intervals sized by the number
+and spacing of cues. It compares recurring offsets with the timing already
+in use and checks whether nearby volume rises support a change. A single
+sound cannot move an entire passage. The app can use embedded PGS timing
+as a second check when available. Without it, the same decoded audio
+provides both speech activity and volume changes. For an isolated start
+with sustained speech, the app compares voice activity, the jump in power
+and the change in average log energy. Small corrections stop at the nearest
+edge of the interval spanned by those measurements.
+
+For individual lines, at least ten isolated strong matches are needed to
+estimate the usual spread of timing errors. The 90th percentile identifies
+unusually large offsets and the median estimates a typical lead. A weak
+sound followed by a stronger phrase is checked against the local background
+and intervening speech. Reading-time and overlap checks limit how far a cue
+can move. These checks do not require another recognition pass.
+
+Reports show the median correction and range. The audio scan is
+limited to 60 seconds of processing time. If it fails, engine timings remain.
+
+For other engines, calibration compares cue starts after pauses with WebRTC voice activity
 in up to five minutes of reference audio near the first cue. It uses the median
 gap when at least half the sampled cues have unambiguous matches within
 ±750 ms, and at least six matches representing 70% or more of the pairs fall

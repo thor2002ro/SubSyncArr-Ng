@@ -62,11 +62,9 @@ export function getTimeoutMs(): number {
 
 export const ENGINE_OUTPUT_LIMIT = 16 * 1024;
 
-function appendOutputTail(output: string, chunk: string): string {
+function appendOutputTail(output: string, chunk: string, limit = ENGINE_OUTPUT_LIMIT): string {
   const combined = output + chunk;
-  return combined.length > ENGINE_OUTPUT_LIMIT
-    ? '[earlier output truncated]\n' + combined.slice(-ENGINE_OUTPUT_LIMIT)
-    : combined;
+  return combined.length > limit ? '[earlier output truncated]\n' + combined.slice(-limit) : combined;
 }
 
 export function execPromise(
@@ -75,6 +73,7 @@ export function execPromise(
   onLog?: (chunk: string) => void,
   args?: string[],
   onReady?: (line: string) => void,
+  stdoutLimit = ENGINE_OUTPUT_LIMIT,
 ): Promise<{ stdout: string; stderr: string }> {
   const timeout = timeoutMs ?? getTimeoutMs();
   return new Promise((resolve, reject) => {
@@ -119,7 +118,7 @@ export function execPromise(
 
     child.stdout!.on('data', (chunk: Buffer) => {
       const text = chunk.toString();
-      stdout = appendOutputTail(stdout, text);
+      stdout = appendOutputTail(stdout, text, stdoutLimit);
       if (onLog) {
         onLog(text);
       }
