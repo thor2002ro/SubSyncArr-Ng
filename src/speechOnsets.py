@@ -13,13 +13,21 @@ import time
 import webrtcvad
 
 
-def onsets(audio, power):
+QUIET_FRAMES = 12
+RISE_FRAMES = 8
+VOICED_FRAMES = 6
+
+
+def onsets(audio, power, strict=None):
     vad = webrtcvad.Vad(2)
+    cautious = webrtcvad.Vad(3) if strict is not None else None
     quiet = voiced = 0
     for frame, data in enumerate(iter(lambda: audio.read(640), b"")):  # 20 ms of mono 16 kHz PCM
         if len(data) < 640:
             break
         speech = vad.is_speech(data, 16000)
+        if cautious is not None:
+            strict.append(cautious.is_speech(data, 16000))
         if power is not None:
             samples = memoryview(data).cast("h")
             energy = sum(map(mul, samples, samples))
@@ -28,7 +36,7 @@ def onsets(audio, power):
         if speech:
             voiced += 1
             if voiced == 4:
-                if quiet >= 12:
+                if quiet >= QUIET_FRAMES:
                     yield (frame - 3) * 20
                 quiet = 0
         else:
@@ -84,7 +92,13 @@ def sustained_starts(power, markers, strong, contrast):
                 break
 
 
-RISE_FRAMES = 8
+def strict_starts(flags):
+    # A second detector on the same PCM can reject transients without another decode.
+    pattern = bytes(QUIET_FRAMES) + bytes([1]) * VOICED_FRAMES
+    pos = flags.find(pattern)
+    while pos != -1:
+        yield (pos + QUIET_FRAMES) * 20
+        pos = flags.find(pattern, pos + len(pattern))
 
 
 def volume_rises(power, contrast):
@@ -94,7 +108,7 @@ def volume_rises(power, contrast):
         if power[i] <= 0:
             continue
         after = power[i:i+RISE_FRAMES]
-        if sum(x > 0 for x in after) < 6:
+        if sum(x > 0 for x in after) < VOICED_FRAMES:
             continue
         gain = sum(map(abs, after)) / max(1, sum(map(abs, power[i-RISE_FRAMES:i])))
         if gain < contrast:
@@ -199,13 +213,14 @@ if __name__ == '__main__':
     video, stream, start, duration, mode, budget = sys.argv[1:]
     began = time.monotonic()
     power = array("q") if mode == "local" else None
+    strict = bytearray() if power is not None else None
     with subprocess.Popen([
         'ffmpeg', '-nostdin', '-v', 'error', '-ss', start, '-i', video,
         # Raw PCM has no timestamps. Pad or trim relative to the seek point.
         '-map', stream, '-af', 'aresample=async=1:first_pts=0',
         '-t', duration, '-ac', '1', '-ar', '16000', '-f', 's16le', '-',
     ], stdout=subprocess.PIPE) as proc:
-        starts = list(onsets(proc.stdout, power))
+        starts = list(onsets(proc.stdout, power, strict))
         if proc.wait():
             raise SystemExit(proc.returncode)
         if power is None:
@@ -218,6 +233,7 @@ if __name__ == '__main__':
                         if captions else audio_evidence(power, strong, contrast))
             evidence["onsetSupport"] = dict(onset_support(power, starts, contrast))
             if not captions:
+                evidence["strictStarts"] = list(strict_starts(strict))
                 evidence["attackEdges"] = dict(attack_edges(power, evidence["onsetSupport"], evidence["rises"]))
             evidence["clearRises"] = list(clear_rises(power, evidence["rises"], contrast))
             print(json.dumps(dict(starts=starts, strong=strong, **evidence)))

@@ -503,6 +503,19 @@ with sustained speech, the app compares voice activity, the jump in power
 and the change in average log energy. Small corrections stop at the nearest
 edge of the interval spanned by those measurements.
 
+Without PGS, Whisper also checks isolated corrections against nearby
+dialogue. The cue being checked cannot vote for itself. A majority of
+nearby lines after pauses must support the proposed timing. A large jump
+is reversed only if the alternative also wins across the surrounding lines.
+For smaller leads, a clear volume rise can move the start later, leaving
+a margin based on the average timing error of the matching lines.
+
+The audio scan also runs a stricter voice detector on the same samples.
+When the first detector reacts to a brief sound, the stricter detector
+and an isolated volume rise can identify a later start. The correction
+retains the typical lead measured for that track. A strong earlier start
+can also be confirmed this way when the next line gives no timing clue.
+
 For individual lines, at least ten isolated strong matches are needed to
 estimate the usual spread of timing errors. The 90th percentile identifies
 unusually large offsets and the median estimates a typical lead. A weak

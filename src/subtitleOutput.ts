@@ -163,6 +163,33 @@ function timingProfile(cues: { from: number; to: number }[], strong: number[]) {
 }
 type TimingProfile = ReturnType<typeof timingProfile>;
 
+// Advance the left edge in cue order and reuse the same window for competing offsets.
+function nearbyVotes(starts: number[], rises: number[], timing: TimingProfile) {
+  let firstCue = 0;
+  let firstRise = 0;
+  return (time: number, eligible?: (index: number) => boolean) => {
+    while (starts[firstCue] < time - timing.nearby) firstCue++;
+    while (rises[firstRise] < time - timing.nearby - timing.range - timing.isolation) firstRise++;
+    return (offset: number) => {
+      let matches = 0;
+      let total = 0;
+      let error = 0;
+      let k = firstRise;
+      for (let j = firstCue; starts[j] <= time + timing.nearby; j++) {
+        if ((eligible && !eligible(j)) || (j > firstCue && starts[j] - starts[j - 1] <= timing.isolation)) continue;
+        const target = starts[j] + offset;
+        while (Math.abs(rises[k + 1] - target) < Math.abs(rises[k] - target)) k++;
+        if (Math.abs(rises[k] - target) <= timing.isolation / 2) {
+          matches++;
+          error += Math.abs(rises[k] - target);
+        }
+        total++;
+      }
+      return { matches, total, error };
+    };
+  };
+}
+
 function whisperShifts(
   cues: { from: number; to: number }[],
   starts: number[],
@@ -196,25 +223,10 @@ function whisperShifts(
   }
   if (!anchors.length) return [];
   // A local estimate can come from the other side of a scene cut.
-  let firstCue = 0;
-  let firstRise = 0;
+  const neighbors = nearbyVotes(starts, rises, timing);
   function localShift(time: number, proposed: number, carried: number) {
     if (!rises.length) return proposed;
-    while (starts[firstCue] < time - timing.nearby) firstCue++;
-    while (rises[firstRise] < time - timing.nearby - timing.range - timing.isolation) firstRise++;
-    function votes(offset: number) {
-      let matches = 0;
-      let total = 0;
-      let k = firstRise;
-      for (let j = firstCue; starts[j] <= time + timing.nearby; j++) {
-        if (j > firstCue && starts[j] - starts[j - 1] <= timing.isolation) continue;
-        const target = starts[j] + offset;
-        while (rises[k] < target - timing.isolation / 2) k++;
-        if (rises[k] <= target + timing.isolation / 2) matches++;
-        total++;
-      }
-      return { matches, total };
-    }
+    const votes = neighbors(time);
     const { matches, total } = votes(proposed);
     if (Math.abs(proposed) >= timing.pause && total >= 6) {
       const original = votes(0).matches;
@@ -293,6 +305,7 @@ function refineGroups(
   referenceTimes: number[],
   audioOnly: boolean,
   timing: TimingProfile,
+  baseline: number[],
 ) {
   const groupRange = timing.cadence / 2;
   // Level rises can lag a spoken onset by a few 20 ms frames.
@@ -342,6 +355,7 @@ function refineGroups(
         for (let j = first; j <= i; j++) {
           shifts[j] += offset;
           ends[j] += offset;
+          baseline[j] += offset;
         }
         end += offset;
       }
@@ -459,13 +473,20 @@ function refineCueStarts(
     rises: number[];
     prominent?: number[];
     attackEdges?: Record<number, [number, number]>;
+    strictStarts?: number[];
+    restarts?: number[];
     clearRises?: number[];
     onsetSupport?: Record<number, number>;
   },
+  baseline: number[],
 ) {
   const { starts: speech, rises, onsetSupport: support = {} } = evidence;
   const prominent = new Set(evidence.prominent);
   const clearRises = new Set(evidence.clearRises);
+  const strict = evidence.strictStarts ?? [];
+  const restarts = new Set(evidence.restarts);
+  let confirmedVoice = 0;
+  let nextRise = 0;
   let rise = 0;
   const offsets = starts.map((time, i) => {
     const start = time + shifts[i];
@@ -499,23 +520,28 @@ function refineCueStarts(
     if (gap < timing.band || shifts[i] !== ends[i]) continue;
     const start = starts[i] + shifts[i];
     const voice = voices[i];
-    // A phrase can start before the search window. Require the next line to confirm the same lead.
+    // Confirm an earlier phrase with the stricter detector or the next line.
+    while (strict[confirmedVoice] < start - timing.pause) confirmedVoice++;
     const early = speech[voice - 1];
     if (
       gap >= timing.pause &&
-      i + 1 < cues.length &&
       early != null &&
       start - early < Math.min(gap, cue.to - cue.from) / 2 &&
       support[early] &&
       strong.has(early) &&
       speech[voice] > start + timing.isolation
     ) {
-      const expected = early + starts[i + 1] - starts[i];
-      if (
+      const confirmedEarly =
+        clearRises.has(early) &&
+        prominent.has(early) &&
+        Math.abs(strict[confirmedVoice] - early) <= timing.band / 2 &&
+        !(strict[confirmedVoice + 1] <= start + timing.isolation);
+      const nextAgrees =
+        i + 1 < cues.length &&
         shifts[i] === shifts[i + 1] &&
-        Math.abs(speech[voice] - expected) <= timing.isolation / 2 &&
-        strong.has(speech[voice])
-      ) {
+        Math.abs(speech[voice] - early - (starts[i + 1] - starts[i])) <= timing.isolation / 2 &&
+        strong.has(speech[voice]);
+      if (confirmedEarly || nextAgrees) {
         shifts[i] += early - start;
         continue;
       }
@@ -524,6 +550,40 @@ function refineCueStarts(
     if (onset == null) continue;
     const delta = onset - start;
     const duration = cue.to - cue.from;
+    // A weak attack can start the normal detector before the actual words.
+    if (
+      strict.length &&
+      gap >= timing.isolation &&
+      Math.abs(delta) <= timing.band / 2 &&
+      strong.has(onset) &&
+      !prominent.has(onset) &&
+      (support[onset] ?? 0) < 400
+    ) {
+      let j = confirmedVoice;
+      while (strict[j] < start - timing.isolation) j++;
+      while (rises[nextRise] < start + timing.isolation) nextRise++;
+      const attack = rises[nextRise];
+      const spoken = strict[j];
+      if (
+        attack <= start + timing.pause &&
+        !(rises[nextRise + 1] <= start + timing.pause) &&
+        Math.abs(spoken - attack) <= timing.isolation / 2 &&
+        !(strict[j + 1] <= start + timing.pause) &&
+        (!support[onset] || (prominent.has(attack) && restarts.has(attack)))
+      ) {
+        const move = Math.min(attack, spoken) - start - lead;
+        const extend = Math.max(0, move + Math.max(1000, duration / 2) - duration);
+        const next = i + 1 < cues.length ? cues[i + 1].from + shifts[i + 1] : Infinity;
+        if (move > 0 && end + extend <= next - 80) {
+          shifts[i] += move;
+          // Do not let the neighboring vote select the rejected transient again.
+          baseline[i] = shifts[i];
+          ends[i] += extend;
+          end += extend;
+          continue;
+        }
+      }
+    }
     const isolated = !(speech[voice + 1] <= start + timing.isolation);
     const edge = evidence.attackEdges?.[onset];
     // Stop at the nearer edge when speech and sustained energy disagree.
@@ -587,6 +647,55 @@ function refineCueStarts(
   }
 }
 
+// Recheck isolated jumps after refinement so the following line keeps its own speech onset.
+function refineFromNeighbors(
+  cues: { from: number; to: number }[],
+  starts: number[],
+  shifts: number[],
+  ends: number[],
+  baseline: number[],
+  evidence: { rises: number[]; clearRises?: number[] },
+  timing: TimingProfile,
+) {
+  const { rises } = evidence;
+  const clear = new Set(evidence.clearRises);
+  const neighbors = nearbyVotes(starts, rises, timing);
+  let rise = 0;
+  let end = -Infinity;
+  for (const [i, cue] of cues.entries()) {
+    if (i) end = Math.max(end, cues[i - 1].to + ends[i - 1]);
+    const jump = Math.abs(shifts[i] - baseline[i]) > timing.isolation;
+    if (cue.from + baseline[i] - end < (jump ? timing.scene : timing.pause)) continue;
+    const start = starts[i] + baseline[i];
+    while (rises[rise] < start - timing.band / 2) rise++;
+    if (rises[rise] == null) break;
+    if (rises[rise] > start + timing.band / 2 || rises[rise + 1] <= start + timing.band / 2) continue;
+    const offset = rises[rise] - starts[i];
+    if (!jump && (!clear.has(rises[rise]) || offset <= shifts[i])) continue;
+    // Require a majority after pauses, then check the competing offset against every surrounding line.
+    const votes = neighbors(starts[i], (j) => j !== i && (!j || cues[j].from - cues[j - 1].to >= timing.band));
+    const { matches, total, error } = votes(offset);
+    if (matches < 2 || matches <= total / 2) continue;
+    const all = neighbors(starts[i], (j) => j !== i);
+    const proposed = all(offset);
+    const current = all(shifts[i]);
+    if (proposed.matches < current.matches) continue;
+    if (proposed.matches === current.matches && (jump || proposed.error >= current.error)) continue;
+    const minDuration = Math.max(1000, (cue.to - cue.from) / 2);
+    if (!jump) {
+      // For small leads keep the average uncertainty of the matching neighbours.
+      const target = offset - Math.round(error / matches);
+      if (target > shifts[i] && cue.to + ends[i] - cue.from - target >= minDuration) shifts[i] = target;
+      continue;
+    }
+    const next = i + 1 < cues.length ? cues[i + 1].from + shifts[i + 1] : Infinity;
+    const stop = Math.min(cue.to + offset, next - 80);
+    if (cue.from + offset < 0 || stop - cue.from - offset < minDuration) continue;
+    shifts[i] = offset;
+    ends[i] = stop - cue.to;
+  }
+}
+
 export async function adjustTiming(
   staged: string,
   video: string | undefined,
@@ -638,9 +747,23 @@ export async function adjustTiming(
           const corrections = whisperShifts(cues, starts, onsets.starts, strong, timing, onsets.rises);
           const reference = onsets.captions ?? onsets.rises;
           if (corrections.length && reference?.length) {
+            const baseline = [...corrections];
             endShifts = correctOutliers(cues, starts, corrections, onsets.strong, timing, onsets);
-            refineGroups(cues, starts, corrections, endShifts, onsets.starts, reference, !onsets.captions, timing);
-            if (onsets.rises?.length) refineCueStarts(cues, starts, corrections, endShifts, strong, timing, onsets);
+            refineGroups(
+              cues,
+              starts,
+              corrections,
+              endShifts,
+              onsets.starts,
+              reference,
+              !onsets.captions,
+              timing,
+              baseline,
+            );
+            if (onsets.rises?.length)
+              refineCueStarts(cues, starts, corrections, endShifts, strong, timing, onsets, baseline);
+            if (!onsets.captions?.length && onsets.rises?.length)
+              refineFromNeighbors(cues, starts, corrections, endShifts, baseline, onsets, timing);
           }
           if (corrections.some(Boolean) || endShifts?.some(Boolean)) {
             shifts = corrections;
